@@ -3,16 +3,21 @@
 # FILE: pptx_generation/logo_extractor.py
 #
 # PURPOSE:
-#   1. Read organisation names from final_one_pager.json.
-#   2. Discover and verify each organisation's official website.
-#   3. Download its logo from that official website.
-#   4. Save logos in the appropriate logo_assets folder.
+#   Read organisation names from output/final_one_pager.json,
+#   discover their official websites, and download their logos.
+#
+# LOGO DESTINATIONS:
+#   logo_assets/company/
+#   logo_assets/gtm_partners/
+#   logo_assets/customers/
+#   logo_assets/competitors/
 #
 # IMPORTANT:
-#   - Does NOT create any JSON files.
-#   - Does NOT modify final_one_pager.json.
-#   - Does NOT use third-party logo websites.
-#   - Does NOT require company_domains.json.
+#   - Does not create another JSON file.
+#   - Does not modify final_one_pager.json.
+#   - Does not require company_domains.json.
+#   - Does not use third-party logo directories.
+#   - Allows official-site-linked image CDNs.
 # ============================================================
 
 from __future__ import annotations
@@ -23,6 +28,7 @@ import json
 import re
 import time
 
+from io import BytesIO
 from pathlib import Path
 from urllib.parse import (
     urljoin,
@@ -60,7 +66,7 @@ FOLDERS = {
 
 MAX_LOGOS_PER_CATEGORY = 4
 
-REQUEST_TIMEOUT = 20
+REQUEST_TIMEOUT = 25
 
 MAX_DOWNLOAD_SIZE = 10 * 1024 * 1024
 
@@ -79,22 +85,18 @@ HEADERS = {
     ),
 }
 
-
-# ============================================================
-# 2. SESSION
-# ============================================================
-
 SESSION = requests.Session()
 SESSION.headers.update(HEADERS)
 
 
 # ============================================================
-# 3. CREATE REQUIRED FOLDERS
+# 2. CREATE LOGO FOLDERS
 # ============================================================
 
 def create_logo_folders():
 
     for folder in FOLDERS.values():
+
         folder.mkdir(
             parents=True,
             exist_ok=True
@@ -102,12 +104,13 @@ def create_logo_folders():
 
 
 # ============================================================
-# 4. READ ORIGINAL JSON
+# 3. READ ORIGINAL ONE-PAGER JSON
 # ============================================================
 
 def load_one_pager():
 
     if not INPUT_JSON.exists():
+
         raise FileNotFoundError(
             f"Input JSON not found: {INPUT_JSON}"
         )
@@ -121,57 +124,13 @@ def load_one_pager():
 
 
 # ============================================================
-# 5. NORMALISE ORGANISATION NAMES
-# ============================================================
-
-def slugify(name: str) -> str:
-
-    name = name.strip().lower()
-
-    name = re.sub(
-        r"[^a-z0-9]+",
-        "_",
-        name
-    )
-
-    return name.strip("_")
-
-
-def clean_name(value):
-
-    if value is None:
-        return None
-
-    if isinstance(value, str):
-
-        value = value.strip()
-
-        return value if value else None
-
-    if isinstance(value, dict):
-
-        for key in (
-            "name",
-            "company_name",
-            "partner_name",
-            "customer_name",
-            "competitor_name",
-            "title",
-        ):
-
-            result = clean_name(value.get(key))
-
-            if result:
-                return result
-
-    return None
-
-
-# ============================================================
-# 6. FIND COMPANY SECTION
+# 4. GET COMPANY SECTION
 # ============================================================
 
 def get_company_section(data):
+
+    if not isinstance(data, dict):
+        return {}
 
     company = data.get("company")
 
@@ -182,7 +141,219 @@ def get_company_section(data):
 
 
 # ============================================================
-# 7. EXTRACT ORGANISATIONS FROM JSON
+# 5. FIND A FIELD RECURSIVELY
+# ============================================================
+
+def find_field(data, possible_names):
+
+    if not isinstance(data, dict):
+        return None
+
+    # First check the current dictionary.
+    for key in possible_names:
+
+        value = data.get(key)
+
+        if value is not None:
+            return value
+
+    # Then search nested dictionaries.
+    for value in data.values():
+
+        if isinstance(value, dict):
+
+            result = find_field(
+                value,
+                possible_names
+            )
+
+            if result is not None:
+                return result
+
+    return None
+
+
+# ============================================================
+# 6. CLEAN ORGANISATION NAMES
+# ============================================================
+
+def clean_name(value):
+
+    if isinstance(value, str):
+
+        name = value.strip()
+
+        return name if name else None
+
+    if isinstance(value, dict):
+
+        # Only use explicit organisation-name fields.
+        name_keys = (
+            "name",
+            "company_name",
+            "partner_name",
+            "customer_name",
+            "competitor_name",
+            "organisation_name",
+            "organization_name",
+        )
+
+        for key in name_keys:
+
+            candidate = value.get(key)
+
+            if isinstance(candidate, str):
+
+                candidate = candidate.strip()
+
+                if candidate:
+                    return candidate
+
+    return None
+
+
+# ============================================================
+# 7. REJECT OBVIOUS DESCRIPTION TEXT
+# ============================================================
+
+def looks_like_organisation_name(name):
+
+    if not name:
+        return False
+
+    name = name.strip()
+
+    words = name.split()
+
+    if not words:
+        return False
+
+    # Descriptions are not organisation names.
+    if len(words) > 8:
+        return False
+
+    lowered = name.lower()
+
+    description_starts = (
+        "trusted by",
+        "used by",
+        "serving",
+        "serves",
+        "providing",
+        "provides",
+        "helps",
+        "helping",
+        "designed for",
+        "built for",
+        "assessli seamlessly",
+        "seamlessly integrates",
+        "integrates into",
+        "integrated into",
+        "the company",
+        "our customers",
+        "our partners",
+    )
+
+    if lowered.startswith(description_starts):
+        return False
+
+    # Reject sentences with sentence-ending punctuation.
+    if re.search(r"[.!?]\s", name):
+        return False
+
+    # Reject long descriptive phrases.
+    descriptive_words = {
+        "seamlessly",
+        "integrates",
+        "integration",
+        "curriculums",
+        "curriculum",
+        "institutes",
+        "platform",
+        "solution",
+        "solutions",
+        "empowers",
+        "enables",
+        "provides",
+        "offering",
+        "offers",
+    }
+
+    if (
+        len(words) >= 5
+        and any(
+            word.lower().strip(",") in descriptive_words
+            for word in words
+        )
+    ):
+        return False
+
+    return True
+
+
+# ============================================================
+# 8. NORMALISE ORGANISATION ENTRIES
+# ============================================================
+
+def normalise_entries(entries):
+
+    if entries is None:
+        return []
+
+    if isinstance(entries, dict):
+        entries = [entries]
+
+    elif isinstance(entries, str):
+        entries = [entries]
+
+    elif not isinstance(entries, list):
+        return []
+
+    output = []
+    seen = set()
+
+    for entry in entries:
+
+        name = clean_name(entry)
+
+        if not name:
+            continue
+
+        if not looks_like_organisation_name(name):
+
+            print(
+                f"Skipping non-organisation entry: {name}"
+            )
+
+            continue
+
+        key = name.casefold()
+
+        if key in seen:
+            continue
+
+        seen.add(key)
+
+        website = None
+
+        if isinstance(entry, dict):
+
+            website = (
+                entry.get("website")
+                or entry.get("official_website")
+                or entry.get("url")
+            )
+
+        output.append({
+            "name": name,
+            "website": website,
+        })
+
+    return output
+
+
+# ============================================================
+# 9. EXTRACT ORGANISATIONS FROM FINAL JSON
 # ============================================================
 
 def extract_organisations(data):
@@ -208,24 +379,25 @@ def extract_organisations(data):
 
         result["company"].append({
             "name": company_name,
-            "website": company.get("website"),
+            "website": (
+                company.get("website")
+                or company.get("official_website")
+            ),
         })
 
     # --------------------------------------------------------
     # GTM partners
     # --------------------------------------------------------
 
-    gtm_entries = company.get(
-        "gtm_partners",
-        []
-    )
-
-    # Support alternative field names.
-    if not gtm_entries:
-        gtm_entries = company.get(
+    gtm_entries = find_field(
+        company,
+        (
+            "gtm_partners",
             "gtm_partner",
-            []
+            "go_to_market_partners",
+            "go_to_market_partner",
         )
+    )
 
     result["gtm_partners"] = normalise_entries(
         gtm_entries
@@ -235,16 +407,14 @@ def extract_organisations(data):
     # Customers
     # --------------------------------------------------------
 
-    customer_entries = company.get(
-        "key_customers",
-        []
-    )
-
-    if not customer_entries:
-        customer_entries = company.get(
+    customer_entries = find_field(
+        company,
+        (
+            "key_customers",
             "customers",
-            []
+            "customer_names",
         )
+    )
 
     result["customers"] = normalise_entries(
         customer_entries
@@ -254,16 +424,14 @@ def extract_organisations(data):
     # Competitors
     # --------------------------------------------------------
 
-    competitor_entries = company.get(
-        "competitors",
-        []
-    )
-
-    if not competitor_entries:
-        competitor_entries = company.get(
+    competitor_entries = find_field(
+        company,
+        (
+            "competitors",
             "main_competitors",
-            []
+            "key_competitors",
         )
+    )
 
     result["competitors"] = normalise_entries(
         competitor_entries
@@ -272,51 +440,8 @@ def extract_organisations(data):
     return result
 
 
-def normalise_entries(entries):
-
-    if entries is None:
-        return []
-
-    if isinstance(entries, str):
-
-        entries = [
-            item.strip()
-            for item in entries.split(",")
-            if item.strip()
-        ]
-
-    elif isinstance(entries, dict):
-
-        entries = [entries]
-
-    elif not isinstance(entries, list):
-
-        return []
-
-    output = []
-
-    for entry in entries:
-
-        name = clean_name(entry)
-
-        if not name:
-            continue
-
-        website = None
-
-        if isinstance(entry, dict):
-            website = entry.get("website")
-
-        output.append({
-            "name": name,
-            "website": website,
-        })
-
-    return output
-
-
 # ============================================================
-# 8. URL HELPERS
+# 10. URL HELPERS
 # ============================================================
 
 def normalise_url(url):
@@ -333,12 +458,13 @@ def normalise_url(url):
         url = "https://" + url
 
     try:
+
         parsed = urlparse(url)
 
-        if not parsed.hostname:
+        if parsed.scheme not in ("http", "https"):
             return None
 
-        if parsed.scheme not in ("http", "https"):
+        if not parsed.hostname:
             return None
 
         return url
@@ -350,6 +476,7 @@ def normalise_url(url):
 def get_domain(url):
 
     try:
+
         hostname = urlparse(url).hostname or ""
 
         return hostname.lower().removeprefix("www.")
@@ -359,7 +486,42 @@ def get_domain(url):
 
 
 # ============================================================
-# 9. SEARCH RESULT URL EXTRACTION
+# 11. DOMAIN BLOCKLIST FOR WEBSITE DISCOVERY
+# ============================================================
+
+BLOCKED_SEARCH_DOMAINS = {
+    "linkedin.com",
+    "facebook.com",
+    "instagram.com",
+    "x.com",
+    "twitter.com",
+    "youtube.com",
+    "wikipedia.org",
+    "crunchbase.com",
+    "bloomberg.com",
+    "zoominfo.com",
+    "pitchbook.com",
+    "tracxn.com",
+    "glassdoor.com",
+    "indeed.com",
+    "duckduckgo.com",
+    "google.com",
+    "bing.com",
+    "reddit.com",
+}
+
+
+def is_blocked_search_domain(domain):
+
+    return any(
+        domain == blocked
+        or domain.endswith("." + blocked)
+        for blocked in BLOCKED_SEARCH_DOMAINS
+    )
+
+
+# ============================================================
+# 12. EXTRACT REAL URL FROM SEARCH RESULT
 # ============================================================
 
 def extract_search_result_url(href):
@@ -371,14 +533,13 @@ def extract_search_result_url(href):
 
     parsed = urlparse(href)
 
-    # DuckDuckGo redirects may contain the real URL
-    # in the "uddg" query parameter.
-
     query = parse_qs(parsed.query)
 
     if "uddg" in query:
 
-        href = unquote(query["uddg"][0])
+        href = unquote(
+            query["uddg"][0]
+        )
 
     elif href.startswith("//"):
 
@@ -390,9 +551,8 @@ def extract_search_result_url(href):
 
     return normalise_url(href)
 
-
 # ============================================================
-# 10. DISCOVER OFFICIAL WEBSITE
+# 13. DISCOVER OFFICIAL WEBSITE USING DDGS
 # ============================================================
 
 def discover_website(name):
@@ -401,120 +561,202 @@ def discover_website(name):
         f"\nSearching official website: {name}"
     )
 
-    search_queries = [
+    try:
+        from ddgs import DDGS
+
+    except ImportError:
+
+        print(
+            "DDGS is unavailable. Install it using: "
+            "pip install -U ddgs"
+        )
+
+        return None
+
+    queries = [
         f"{name} official website",
-        f"{name} company official site",
+        f"{name} official company homepage",
     ]
 
-    candidates = []
+    candidates = {}
 
-    for query in search_queries:
+    try:
 
-        try:
+        with DDGS() as ddgs:
 
-            response = SESSION.get(
-                "https://html.duckduckgo.com/html/",
-                params={"q": query},
-                timeout=REQUEST_TIMEOUT,
-            )
+            for query in queries:
 
-            response.raise_for_status()
-
-            soup = BeautifulSoup(
-                response.text,
-                "html.parser"
-            )
-
-            for link in soup.select(
-                "a.result__a"
-            ):
-
-                url = extract_search_result_url(
-                    link.get("href")
+                print(
+                    f"Search query: {query}"
                 )
 
-                if url:
-                    candidates.append(url)
+                results = ddgs.text(
+                    query,
+                    max_results=10,
+                )
 
-            if candidates:
-                break
+                for item in results:
 
-        except requests.RequestException as error:
+                    url = normalise_url(
+                        item.get("href")
+                        or item.get("url")
+                    )
 
-            print(
-                f"Search attempt failed: {error}"
-            )
+                    if not url:
+                        continue
 
-        time.sleep(1)
+                    domain = get_domain(url)
 
-    # Remove duplicate domains.
-    unique = {}
+                    if not domain:
+                        continue
 
-    for url in candidates:
+                    if is_blocked_search_domain(domain):
+                        continue
 
-        domain = get_domain(url)
+                    candidates[domain] = {
+                        "url": url,
+                        "title": item.get("title", ""),
+                        "body": item.get("body", ""),
+                    }
 
-        if domain:
-            unique[domain] = url
+                if candidates:
+                    break
 
-    candidates = list(unique.values())
+    except Exception as error:
 
-    # Never consider known third-party platforms
-    # as the organisation's official website.
+        print(
+            f"DDGS search error: {error}"
+        )
 
-    blocked_domains = (
-        "linkedin.com",
-        "facebook.com",
-        "instagram.com",
-        "x.com",
-        "twitter.com",
-        "youtube.com",
-        "wikipedia.org",
-        "crunchbase.com",
-        "bloomberg.com",
-        "zoominfo.com",
-        "pitchbook.com",
-        "tracxn.com",
-        "glassdoor.com",
-        "indeed.com",
-        "duckduckgo.com",
-        "google.com",
-        "bing.com",
+        return None
+
+    if not candidates:
+
+        print(
+            f"No website candidates found for {name}"
+        )
+
+        return None
+
+    # --------------------------------------------------------
+    # Rank search results
+    # --------------------------------------------------------
+
+    ignored_words = {
+        "ai",
+        "inc",
+        "llc",
+        "ltd",
+        "limited",
+        "company",
+        "corporation",
+        "technologies",
+        "technology",
+        "solutions",
+        "official",
+    }
+
+    target_words = set(
+        re.findall(
+            r"[a-z0-9]+",
+            name.lower()
+        )
     )
 
-    candidates = [
-        url
-        for url in candidates
-        if not any(
-            get_domain(url) == blocked
-            or get_domain(url).endswith("." + blocked)
-            for blocked in blocked_domains
+    target_words -= ignored_words
+
+    ranked = []
+
+    for domain, details in candidates.items():
+
+        title = details["title"].lower()
+        body = details["body"].lower()
+
+        domain_words = set(
+            re.findall(
+                r"[a-z0-9]+",
+                domain.lower()
+            )
         )
-    ]
 
-    # Verify candidates against the organisation name.
-    for url in candidates:
+        score = 0
 
-        if verify_official_website(url, name):
+        score += (
+            6
+            * len(
+                target_words.intersection(domain_words)
+            )
+        )
+
+        score += (
+            4
+            * sum(
+                1
+                for word in target_words
+                if word in title
+            )
+        )
+
+        score += (
+            2
+            * sum(
+                1
+                for word in target_words
+                if word in body
+            )
+        )
+
+        if "official website" in title:
+            score += 2
+
+        ranked.append(
+            (score, details["url"])
+        )
+
+    ranked.sort(
+        key=lambda item: item[0],
+        reverse=True
+    )
+
+    # --------------------------------------------------------
+    # Verify websites before accepting them
+    # --------------------------------------------------------
+
+    for score, url in ranked:
+
+        if score <= 0:
+            continue
+
+        print(
+            f"Verifying website candidate: {url}"
+        )
+
+        if verify_official_website(
+            url,
+            name
+        ):
 
             print(
-                f"Official website found: {url}"
+                f"Official website verified: {url}"
             )
 
             return url
 
     print(
-        f"Could not verify an official website for: {name}"
+        f"Could not verify an official website for {name}"
     )
 
     return None
 
 
 # ============================================================
-# 11. VERIFY OFFICIAL WEBSITE
+# 14. VERIFY OFFICIAL WEBSITE
 # ============================================================
 
-def verify_official_website(url, organisation_name):
+def verify_official_website(
+    url,
+    organisation_name
+):
 
     try:
 
@@ -538,11 +780,14 @@ def verify_official_website(url, organisation_name):
             "html.parser"
         )
 
-        title = (
-            soup.title.get_text(" ", strip=True)
-            if soup.title
-            else ""
-        )
+        title = ""
+
+        if soup.title:
+
+            title = soup.title.get_text(
+                " ",
+                strip=True
+            )
 
         metadata = []
 
@@ -553,82 +798,200 @@ def verify_official_website(url, organisation_name):
             if content:
                 metadata.append(content)
 
-        site_text = " ".join(
-            [title] + metadata
+        # Include organisation names from JSON-LD.
+        structured_names = []
+
+        for script in soup.find_all(
+            "script",
+            type="application/ld+json"
+        ):
+
+            try:
+
+                data = json.loads(
+                    script.string or script.get_text()
+                )
+
+                structured_names.extend(
+                    extract_structured_names(data)
+                )
+
+            except Exception:
+                continue
+
+        identity_text = " ".join(
+            [title]
+            + metadata
+            + structured_names
         ).lower()
 
-        target = organisation_name.lower()
+        target = organisation_name.lower().strip()
 
-        target_words = set(
-            re.findall(r"[a-z0-9]+", target)
-        )
-
-        site_words = set(
-            re.findall(r"[a-z0-9]+", site_text)
-        )
-
-        # Match organisation name against website metadata.
-        if target and target in site_text:
+        # Exact organisation name in website identity.
+        if target in identity_text:
             return True
 
-        # Allow meaningful multiword matches.
-        meaningful_words = {
-            word
-            for word in target_words
-            if len(word) > 2
+        # Normalise organisation words.
+        ignored_words = {
+            "ai",
+            "inc",
+            "llc",
+            "ltd",
+            "limited",
+            "company",
+            "corporation",
+            "technologies",
+            "technology",
+            "solutions",
         }
 
-        if meaningful_words:
-
-            matched = meaningful_words.intersection(
-                site_words
+        target_words = set(
+            re.findall(
+                r"[a-z0-9]+",
+                target
             )
-
-            if len(matched) == len(meaningful_words):
-                return True
-
-        # Also compare organisation name with domain.
-        domain = get_domain(
-            response.url
         )
+
+        target_words -= ignored_words
+
+        if not target_words:
+            return False
+
+        # Strong match: all meaningful words occur
+        # in the website identity text.
+        identity_words = set(
+            re.findall(
+                r"[a-z0-9]+",
+                identity_text
+            )
+        )
+
+        if target_words.issubset(identity_words):
+            return True
+
+        # Strong domain match: all meaningful organisation
+        # words are represented in the domain.
+        domain = get_domain(response.url)
 
         domain_words = set(
-            re.findall(r"[a-z0-9]+", domain)
+            re.findall(
+                r"[a-z0-9]+",
+                domain
+            )
         )
 
-        if meaningful_words.intersection(domain_words):
+        if target_words.issubset(domain_words):
             return True
 
         return False
 
-    except requests.RequestException:
+    except requests.RequestException as error:
+
+        print(
+            f"Website verification failed: {error}"
+        )
+
         return False
 
-# ============================================================
-# 12. CHECK WHETHER AN IMAGE BELONGS TO OFFICIAL DOMAIN
-# ============================================================
-
-def is_official_domain(image_url, website_url):
-
-    image_domain = get_domain(image_url)
-    website_domain = get_domain(website_url)
-
-    if not image_domain or not website_domain:
-        return False
-
-    return (
-        image_domain == website_domain
-        or image_domain.endswith("." + website_domain)
-    )
-
 
 # ============================================================
-# 13. EXTRACT JSON-LD LOGOS
+# 15. EXTRACT ORGANISATION NAMES FROM JSON-LD
 # ============================================================
 
-def extract_jsonld_logos(soup):
+def extract_structured_names(data):
+
+    names = []
+
+    if isinstance(data, list):
+
+        for item in data:
+
+            names.extend(
+                extract_structured_names(item)
+            )
+
+    elif isinstance(data, dict):
+
+        for key in (
+            "name",
+            "legalName",
+        ):
+
+            value = data.get(key)
+
+            if isinstance(value, str):
+                names.append(value)
+
+        for value in data.values():
+
+            if isinstance(value, (dict, list)):
+
+                names.extend(
+                    extract_structured_names(value)
+                )
+
+    return names
+
+
+# ============================================================
+# 16. EXTRACT JSON-LD LOGO URLS
+# ============================================================
+
+def extract_jsonld_logos(soup, website_url):
 
     results = []
+
+    def inspect(item):
+
+        if isinstance(item, list):
+
+            for child in item:
+                inspect(child)
+
+        elif isinstance(item, dict):
+
+            item_type = item.get("@type", "")
+
+            if isinstance(item_type, list):
+                item_type = " ".join(item_type)
+
+            is_organisation = any(
+                word in str(item_type).lower()
+                for word in (
+                    "organization",
+                    "corporation",
+                    "brand",
+                    "localbusiness",
+                )
+            )
+
+            if is_organisation:
+
+                logo = item.get("logo")
+
+                if isinstance(logo, str):
+
+                    results.append(
+                        urljoin(website_url, logo)
+                    )
+
+                elif isinstance(logo, dict):
+
+                    logo_url = (
+                        logo.get("contentUrl")
+                        or logo.get("url")
+                    )
+
+                    if logo_url:
+
+                        results.append(
+                            urljoin(website_url, logo_url)
+                        )
+
+            for value in item.values():
+
+                if isinstance(value, (dict, list)):
+                    inspect(value)
 
     for script in soup.find_all(
         "script",
@@ -641,60 +1004,16 @@ def extract_jsonld_logos(soup):
                 script.string or script.get_text()
             )
 
+            inspect(data)
+
         except Exception:
             continue
-
-        def inspect_jsonld(item):
-
-            if isinstance(item, list):
-
-                for child in item:
-                    inspect_jsonld(child)
-
-            elif isinstance(item, dict):
-
-                item_type = item.get("@type", "")
-
-                if isinstance(item_type, list):
-                    item_type = " ".join(item_type)
-
-                if any(
-                    word in str(item_type).lower()
-                    for word in (
-                        "organization",
-                        "corporation",
-                        "brand",
-                        "localbusiness",
-                    )
-                ):
-
-                    logo = item.get("logo")
-
-                    if isinstance(logo, str):
-                        results.append(logo)
-
-                    elif isinstance(logo, dict):
-
-                        content_url = (
-                            logo.get("contentUrl")
-                            or logo.get("url")
-                        )
-
-                        if content_url:
-                            results.append(content_url)
-
-                for value in item.values():
-
-                    if isinstance(value, (dict, list)):
-                        inspect_jsonld(value)
-
-        inspect_jsonld(data)
 
     return results
 
 
 # ============================================================
-# 14. IDENTIFY LOGO-RELATED HTML ELEMENTS
+# 17. DETECT LOGO-RELATED ELEMENTS
 # ============================================================
 
 def element_looks_like_logo(element):
@@ -729,81 +1048,157 @@ def element_is_in_header(element):
 
 
 # ============================================================
-# 15. EXTRACT IMAGE URLS FROM HTML
+# 18. EXTRACT IMAGE URLS FROM SRCSET
 # ============================================================
 
-def extract_html_image_candidates(soup, website_url):
+def extract_srcset_urls(srcset):
+
+    urls = []
+
+    if not srcset:
+        return urls
+
+    for item in srcset.split(","):
+
+        parts = item.strip().split()
+
+        if parts:
+
+            urls.append(parts[0])
+
+    return urls
+
+
+# ============================================================
+# 19. EXTRACT CSS BACKGROUND IMAGE URLS
+# ============================================================
+
+def extract_css_urls(css_text):
+
+    return re.findall(
+        r"url\(\s*['\"]?(.*?)['\"]?\s*\)",
+        css_text,
+        flags=re.IGNORECASE,
+    )
+
+
+# ============================================================
+# 20. EXTRACT LOGO CANDIDATES FROM WEBSITE
+# ============================================================
+
+def extract_html_image_candidates(
+    soup,
+    website_url,
+):
 
     candidates = []
 
-    # --------------------------------------------------------
-    # A. JSON-LD logos
-    # --------------------------------------------------------
+    def add(priority, value):
 
-    for image_url in extract_jsonld_logos(soup):
+        if not value:
+            return
 
-        candidates.append((
-            1,
-            urljoin(website_url, image_url)
-        ))
+        candidates.append(
+            (priority, value)
+        )
 
     # --------------------------------------------------------
-    # B. Images explicitly identified as logos
+    # A. JSON-LD logo
+    # --------------------------------------------------------
+
+    for url in extract_jsonld_logos(
+        soup,
+        website_url
+    ):
+
+        add(1, url)
+
+    # --------------------------------------------------------
+    # B. Images explicitly marked as logos
     # --------------------------------------------------------
 
     for image in soup.find_all("img"):
 
-        if element_looks_like_logo(image):
+        if not element_looks_like_logo(image):
+            continue
 
-            image_url = (
-                image.get("src")
-                or image.get("data-src")
-                or image.get("data-lazy-src")
-                or image.get("data-original")
+        for attribute in (
+            "src",
+            "data-src",
+            "data-lazy-src",
+            "data-original",
+        ):
+
+            value = image.get(attribute)
+
+            if value:
+                add(
+                    1,
+                    urljoin(website_url, value)
+                )
+
+        for value in extract_srcset_urls(
+            image.get("srcset")
+        ):
+
+            add(
+                2,
+                urljoin(website_url, value)
             )
 
-            if image_url:
+    # --------------------------------------------------------
+    # C. Logo images inside header and navigation
+    # --------------------------------------------------------
 
-                candidates.append((
-                    2,
-                    urljoin(website_url, image_url)
-                ))
+    for image in soup.find_all("img"):
 
-            # Handle responsive image attributes.
-            srcset = image.get("srcset")
+        if not element_is_in_header(image):
+            continue
 
-            if srcset:
+        for attribute in (
+            "src",
+            "data-src",
+            "data-lazy-src",
+            "data-original",
+        ):
 
-                first_url = srcset.split(",")[0].strip().split()[0]
+            value = image.get(attribute)
 
-                candidates.append((
+            if value:
+                add(
                     3,
-                    urljoin(website_url, first_url)
-                ))
+                    urljoin(website_url, value)
+                )
 
-    # --------------------------------------------------------
-    # C. Logo images inside header/navigation
-    # --------------------------------------------------------
+        for value in extract_srcset_urls(
+            image.get("srcset")
+        ):
 
-    for image in soup.find_all("img"):
-
-        if element_is_in_header(image):
-
-            image_url = (
-                image.get("src")
-                or image.get("data-src")
-                or image.get("data-lazy-src")
+            add(
+                3,
+                urljoin(website_url, value)
             )
 
-            if image_url:
+    # --------------------------------------------------------
+    # D. Picture/source responsive images
+    # --------------------------------------------------------
 
-                candidates.append((
-                    4,
-                    urljoin(website_url, image_url)
-                ))
+    for source in soup.find_all("source"):
+
+        if not element_is_in_header(source):
+            continue
+
+        for value in extract_srcset_urls(
+            source.get("srcset")
+        ):
+
+            add(
+                3,
+                urljoin(website_url, value)
+            )
 
     # --------------------------------------------------------
-    # D. Inline SVG elements
+    # E. Inline SVG logos
     # --------------------------------------------------------
 
     for svg in soup.find_all("svg"):
@@ -813,36 +1208,37 @@ def extract_html_image_candidates(soup, website_url):
             or element_is_in_header(svg)
         ):
 
-            candidates.append((
+            add(
                 1,
                 ("INLINE_SVG", str(svg))
-            ))
+            )
 
     # --------------------------------------------------------
-    # E. SVG files referenced by image elements
+    # F. SVG image files
     # --------------------------------------------------------
 
     for image in soup.find_all("img"):
 
-        image_url = (
+        if not (
+            element_looks_like_logo(image)
+            or element_is_in_header(image)
+        ):
+            continue
+
+        value = (
             image.get("src")
             or image.get("data-src")
         )
 
-        if image_url and ".svg" in image_url.lower():
+        if value and ".svg" in value.lower():
 
-            if (
-                element_looks_like_logo(image)
-                or element_is_in_header(image)
-            ):
-
-                candidates.append((
-                    2,
-                    urljoin(website_url, image_url)
-                ))
+            add(
+                1,
+                urljoin(website_url, value)
+            )
 
     # --------------------------------------------------------
-    # F. CSS background images on logo elements
+    # G. Inline CSS backgrounds
     # --------------------------------------------------------
 
     for element in soup.find_all(
@@ -855,44 +1251,31 @@ def extract_html_image_candidates(soup, website_url):
         ):
             continue
 
-        style = element.get("style", "")
+        for value in extract_css_urls(
+            element.get("style", "")
+        ):
 
-        matches = re.findall(
-            r"background(?:-image)?\s*:[^;]*?url\(['\"]?(.*?)['\"]?\)",
-            style,
-            flags=re.IGNORECASE,
-        )
-
-        for image_url in matches:
-
-            if image_url.startswith("data:"):
-                candidates.append((
-                    2,
-                    image_url
-                ))
-
-            else:
-                candidates.append((
-                    3,
-                    urljoin(website_url, image_url)
-                ))
+            add(
+                2,
+                urljoin(website_url, value)
+            )
 
     # --------------------------------------------------------
-    # G. CSS files linked from the official website
+    # H. Linked CSS stylesheets
     # --------------------------------------------------------
 
     for stylesheet in soup.find_all(
         "link",
-        rel=lambda value: value and "stylesheet" in value
+        rel=lambda value: (
+            value
+            and "stylesheet" in value
+        )
     ):
 
         css_url = urljoin(
             website_url,
             stylesheet.get("href", "")
         )
-
-        if not is_official_domain(css_url, website_url):
-            continue
 
         try:
 
@@ -901,45 +1284,31 @@ def extract_html_image_candidates(soup, website_url):
                 timeout=REQUEST_TIMEOUT
             )
 
-            if response.status_code != 200:
-                continue
+            response.raise_for_status()
 
             css_text = response.text
 
-            # Only consider CSS rules that contain "logo".
-            for rule in re.findall(
+            # Only consider CSS rules mentioning "logo".
+            rules = re.findall(
                 r"([^{}]*logo[^{}]*)\{([^{}]*)\}",
                 css_text,
                 flags=re.IGNORECASE,
-            ):
+            )
 
-                css_body = rule[1]
+            for selector, body in rules:
 
-                urls = re.findall(
-                    r"url\(['\"]?(.*?)['\"]?\)",
-                    css_body,
-                    flags=re.IGNORECASE,
-                )
+                for value in extract_css_urls(body):
 
-                for image_url in urls:
-
-                    if image_url.startswith("data:"):
-                        candidates.append((
-                            2,
-                            image_url
-                        ))
-
-                    else:
-                        candidates.append((
-                            3,
-                            urljoin(css_url, image_url)
-                        ))
+                    add(
+                        2,
+                        urljoin(css_url, value)
+                    )
 
         except requests.RequestException:
             continue
 
     # --------------------------------------------------------
-    # Sort by priority and remove duplicates
+    # I. Sort by priority and remove duplicates
     # --------------------------------------------------------
 
     candidates.sort(
@@ -952,49 +1321,105 @@ def extract_html_image_candidates(soup, website_url):
     for priority, value in candidates:
 
         if isinstance(value, tuple):
-            key = value[1][:500]
+
+            key = (
+                "INLINE_SVG",
+                value[1]
+            )
+
         else:
+
             key = value
 
-        if key not in seen:
+        if key in seen:
+            continue
 
-            seen.add(key)
+        seen.add(key)
 
-            unique.append((
-                priority,
-                value
-            ))
+        unique.append(
+            (priority, value)
+        )
 
     return unique
 
+# ============================================================
+# 21. CHECK WHETHER A URL IS AN IMAGE
+# ============================================================
+
+def is_image_url(url):
+
+    if not isinstance(url, str):
+        return False
+
+    if url.startswith("data:image/"):
+        return True
+
+    path = urlparse(url).path.lower()
+
+    return path.endswith(
+        (
+            ".png",
+            ".jpg",
+            ".jpeg",
+            ".webp",
+            ".gif",
+            ".svg",
+            ".avif",
+        )
+    )
+
 
 # ============================================================
-# 16. DOWNLOAD IMAGE BYTES
+# 22. DOWNLOAD IMAGE BYTES
 # ============================================================
 
-def download_image_bytes(image_url, website_url):
+def download_image_bytes(image_url):
 
-    if image_url.startswith("data:"):
+    if not image_url:
+        return None
+
+    # --------------------------------------------------------
+    # Data URI image
+    # --------------------------------------------------------
+
+    if image_url.startswith("data:image/"):
 
         try:
 
-            header, encoded = image_url.split(",", 1)
+            header, encoded = image_url.split(
+                ",",
+                1
+            )
 
             if ";base64" in header:
 
-                return base64.b64decode(
+                image_bytes = base64.b64decode(
                     encoded
                 )
 
-            return unquote(encoded).encode("utf-8")
+            else:
+
+                image_bytes = unquote(
+                    encoded
+                ).encode("utf-8")
+
+            if len(image_bytes) > MAX_DOWNLOAD_SIZE:
+                return None
+
+            return image_bytes
 
         except Exception:
             return None
 
-    if not is_official_domain(
-        image_url,
-        website_url
-    ):
+    # --------------------------------------------------------
+    # Normal website image
+    # --------------------------------------------------------
+
+    image_url = normalise_url(
+        image_url
+    )
+
+    if not image_url:
         return None
 
     try:
@@ -1008,25 +1433,23 @@ def download_image_bytes(image_url, website_url):
 
         response.raise_for_status()
 
-        # Do not follow redirects to third-party domains.
-        if not is_official_domain(
-            response.url,
-            website_url
-        ):
-            return None
-
         content_type = response.headers.get(
             "Content-Type",
             ""
         ).lower()
 
-        if not (
-            content_type.startswith("image/")
-            or image_url.lower().split("?")[0].endswith(
-                (".svg", ".png", ".jpg", ".jpeg", ".webp")
-            )
-        ):
-            return None
+        # Only accept image content.
+        if not content_type.startswith("image/"):
+
+            if not is_image_url(image_url):
+                return None
+
+            # SVG servers sometimes return text/xml.
+            if not (
+                "svg" in content_type
+                or image_url.lower().endswith(".svg")
+            ):
+                return None
 
         chunks = []
         total_size = 0
@@ -1041,44 +1464,65 @@ def download_image_bytes(image_url, website_url):
             total_size += len(chunk)
 
             if total_size > MAX_DOWNLOAD_SIZE:
+
+                print(
+                    "Image exceeds maximum download size."
+                )
+
                 return None
 
             chunks.append(chunk)
 
-        return b"".join(chunks)
+        image_bytes = b"".join(chunks)
 
-    except requests.RequestException:
+        if not image_bytes:
+            return None
+
+        return image_bytes
+
+    except requests.RequestException as error:
+
+        print(
+            f"Image download failed: {error}"
+        )
+
         return None
 
 
 # ============================================================
-# 17. CONVERT SVG TO PNG
+# 23. CONVERT SVG TO PNG
 # ============================================================
 
-def svg_to_png(svg_content):
+def convert_svg_to_png(svg_bytes):
 
     try:
 
         import cairosvg
 
         return cairosvg.svg2png(
-            bytestring=svg_content.encode("utf-8"),
-            output_width=1000,
+            bytestring=svg_bytes,
+            output_width=1200,
         )
 
-    except Exception:
+    except Exception as error:
+
+        print(
+            f"SVG conversion failed: {error}"
+        )
+
         return None
 
 
 # ============================================================
-# 18. NORMALISE AND SAVE IMAGE
+# 24. NORMALISE IMAGE AND SAVE AS PNG
 # ============================================================
 
-def save_logo_image(image_bytes, output_path):
+def save_logo_image(
+    image_bytes,
+    output_path,
+):
 
     try:
-
-        from io import BytesIO
 
         image = Image.open(
             BytesIO(image_bytes)
@@ -1086,33 +1530,49 @@ def save_logo_image(image_bytes, output_path):
 
         image.load()
 
-        # Convert to RGBA to preserve transparency.
-        if image.mode not in ("RGBA", "LA"):
-            image = image.convert("RGBA")
+        # Convert image to RGBA.
+        image = image.convert("RGBA")
 
-        else:
-            image = image.convert("RGBA")
+        # Trim transparent borders without removing
+        # white portions of the actual logo.
+        alpha = image.getchannel("A")
 
-        # Trim transparent or uniform outer borders.
-        background = Image.new(
-            "RGBA",
-            image.size,
-            image.getpixel((0, 0))
-        )
-
-        difference = ImageChops.difference(
-            image,
-            background
-        )
-
-        bounding_box = difference.getbbox()
+        bounding_box = alpha.getbbox()
 
         if bounding_box:
-            image = image.crop(bounding_box)
 
-        # Reject extremely small images.
-        if image.width < 20 or image.height < 20:
+            image = image.crop(
+                bounding_box
+            )
+
+        # Reject tiny images.
+        if (
+            image.width < 24
+            or image.height < 24
+        ):
+
+            print(
+                "Rejected image: dimensions too small."
+            )
+
             return False
+
+        # Reject extremely large dimensions.
+        if (
+            image.width > 10000
+            or image.height > 10000
+        ):
+
+            return False
+
+        # Reject tiny decorative images.
+        if image.width * image.height < 1200:
+            return False
+
+        output_path.parent.mkdir(
+            parents=True,
+            exist_ok=True
+        )
 
         image.save(
             output_path,
@@ -1122,31 +1582,49 @@ def save_logo_image(image_bytes, output_path):
 
         return True
 
-    except Exception:
+    except Exception as error:
+
+        print(
+            f"Image processing failed: {error}"
+        )
+
         return False
 
 
 # ============================================================
-# 19. SAVE INLINE SVG
+# 25. SAVE INLINE SVG
 # ============================================================
 
-def save_inline_svg(svg_content, output_path):
+def save_inline_svg(
+    svg_content,
+    output_path,
+):
 
-    png_bytes = svg_to_png(
-        svg_content
-    )
+    try:
 
-    if not png_bytes:
+        png_bytes = convert_svg_to_png(
+            svg_content.encode("utf-8")
+        )
+
+        if not png_bytes:
+            return False
+
+        return save_logo_image(
+            png_bytes,
+            output_path
+        )
+
+    except Exception as error:
+
+        print(
+            f"Inline SVG processing failed: {error}"
+        )
+
         return False
 
-    return save_logo_image(
-        png_bytes,
-        output_path
-    )
-
 
 # ============================================================
-# 20. TRY ALL LOGO CANDIDATES
+# 26. DOWNLOAD LOGO FROM OFFICIAL WEBSITE
 # ============================================================
 
 def download_logo_from_website(
@@ -1156,7 +1634,7 @@ def download_logo_from_website(
 ):
 
     print(
-        f"Inspecting official website: {website_url}"
+        f"\nInspecting official website: {website_url}"
     )
 
     try:
@@ -1169,18 +1647,18 @@ def download_logo_from_website(
 
         response.raise_for_status()
 
-        final_website_url = response.url
-
-        if not is_official_domain(
-            final_website_url,
-            website_url
-        ):
+        if "text/html" not in response.headers.get(
+            "Content-Type",
+            ""
+        ).lower():
 
             print(
-                "Website redirected to a different domain."
+                "The website did not return HTML."
             )
 
             return False
+
+        final_website_url = response.url
 
         soup = BeautifulSoup(
             response.text,
@@ -1200,13 +1678,22 @@ def download_logo_from_website(
 
             return False
 
+        print(
+            f"Found {len(candidates)} logo candidates."
+        )
+
+        # ----------------------------------------------------
+        # Try each candidate in priority order.
+        # ----------------------------------------------------
+
         for number, (priority, candidate) in enumerate(
             candidates,
             start=1
         ):
 
             print(
-                f"Trying logo candidate {number}..."
+                f"Trying logo candidate {number} "
+                f"(priority {priority})..."
             )
 
             # Inline SVG
@@ -1223,42 +1710,38 @@ def download_logo_from_website(
                 if success:
 
                     print(
-                        f"Downloaded logo for {organisation_name}"
+                        f"Successfully saved logo for "
+                        f"{organisation_name}"
                     )
 
                     return True
 
                 continue
 
-            # Normal image URL or data URL
+            # Download normal image or SVG.
             image_bytes = download_image_bytes(
-                candidate,
-                final_website_url
+                candidate
             )
 
             if not image_bytes:
                 continue
 
-            # Handle SVG returned by an image URL.
-            if (
+            # Identify SVG from content or URL.
+            is_svg = (
                 candidate.lower().split("?")[0].endswith(".svg")
-                or image_bytes.lstrip().startswith(b"<svg")
-                or b"<svg" in image_bytes[:1000]
-            ):
+                or b"<svg" in image_bytes[:2000].lower()
+            )
 
-                try:
+            if is_svg:
 
-                    svg_bytes = image_bytes
+                png_bytes = convert_svg_to_png(
+                    image_bytes
+                )
 
-                    import cairosvg
-
-                    image_bytes = cairosvg.svg2png(
-                        bytestring=svg_bytes,
-                        output_width=1000,
-                    )
-
-                except Exception:
+                if not png_bytes:
                     continue
+
+                image_bytes = png_bytes
 
             if save_logo_image(
                 image_bytes,
@@ -1266,13 +1749,14 @@ def download_logo_from_website(
             ):
 
                 print(
-                    f"Downloaded logo for {organisation_name}"
+                    f"Successfully saved logo for "
+                    f"{organisation_name}"
                 )
 
                 return True
 
         print(
-            f"All logo candidates failed for {organisation_name}"
+            f"All candidates failed for {organisation_name}"
         )
 
         return False
@@ -1280,13 +1764,14 @@ def download_logo_from_website(
     except requests.RequestException as error:
 
         print(
-            f"Website access failed: {error}"
+            f"Official website access failed: {error}"
         )
 
         return False
 
+
 # ============================================================
-# 21. GET VERIFIED WEBSITE
+# 27. GET VERIFIED OFFICIAL WEBSITE
 # ============================================================
 
 def get_verified_website(
@@ -1294,17 +1779,16 @@ def get_verified_website(
     supplied_website=None,
 ):
 
-    # First try a website already present in the original
-    # JSON, if one exists. It must still be verified.
-
     supplied_website = normalise_url(
         supplied_website
     )
 
+    # First try website already present in original JSON.
     if supplied_website:
 
         print(
-            f"Checking supplied website for {organisation_name}"
+            f"Checking supplied website for "
+            f"{organisation_name}"
         )
 
         if verify_official_website(
@@ -1318,16 +1802,19 @@ def get_verified_website(
 
             return supplied_website
 
-    # If no website is supplied or verification fails,
-    # discover the official website automatically.
+        print(
+            "Supplied website could not be verified. "
+            "Trying automatic discovery."
+        )
 
+    # Discover website automatically.
     return discover_website(
         organisation_name
     )
 
 
 # ============================================================
-# 22. PROCESS ONE ORGANISATION
+# 28. PROCESS ONE ORGANISATION
 # ============================================================
 
 def process_organisation(
@@ -1342,14 +1829,21 @@ def process_organisation(
 
     folder = FOLDERS[category]
 
-    filename = slugify(name) + ".png"
+    filename = (
+        re.sub(
+            r"[^a-z0-9]+",
+            "_",
+            name.lower()
+        ).strip("_")
+        + ".png"
+    )
 
     output_path = folder / filename
 
-    print("\n" + "=" * 60)
+    print("\n" + "=" * 65)
     print(f"Organisation: {name}")
     print(f"Category: {category}")
-    print("=" * 60)
+    print("=" * 65)
 
     website = get_verified_website(
         name,
@@ -1359,7 +1853,7 @@ def process_organisation(
     if not website:
 
         print(
-            f"SKIPPED: Official website not verified for {name}"
+            f"SKIPPED: No verified official website for {name}"
         )
 
         return False
@@ -1386,7 +1880,7 @@ def process_organisation(
 
 
 # ============================================================
-# 23. PROCESS CATEGORY
+# 29. PROCESS CATEGORY
 # ============================================================
 
 def process_category(
@@ -1394,7 +1888,7 @@ def process_category(
     organisations,
 ):
 
-    print("\n\n")
+    print("\n")
     print("#" * 65)
     print(f"PROCESSING CATEGORY: {category.upper()}")
     print("#" * 65)
@@ -1404,18 +1898,16 @@ def process_category(
 
     for organisation in organisations:
 
-        if process_organisation(
+        success = process_organisation(
             organisation,
             category
-        ):
+        )
 
+        if success:
             successful += 1
-
         else:
-
             failed += 1
 
-        # Avoid sending too many requests too quickly.
         time.sleep(1)
 
     print("\nCATEGORY SUMMARY")
@@ -1427,7 +1919,7 @@ def process_category(
 
 
 # ============================================================
-# 24. MAIN EXECUTION
+# 30. MAIN EXECUTION
 # ============================================================
 
 def main():
@@ -1437,19 +1929,20 @@ def main():
     print("COMPANY LOGO EXTRACTOR")
     print("=" * 65)
 
-    # Create only the required image folders.
     create_logo_folders()
 
-    # Read the existing final one-pager JSON.
+    # Read original JSON.
     data = load_one_pager()
 
-    # Extract organisation names from the JSON.
-    organisations = extract_organisations(data)
+    # Extract names from original JSON.
+    organisations = extract_organisations(
+        data
+    )
 
     total_successful = 0
     total_failed = 0
 
-    # Process all categories.
+    # Process each category.
     for category in (
         "company",
         "gtm_partners",
@@ -1465,7 +1958,8 @@ def main():
         if not items:
 
             print(
-                f"\nNo organisations found for {category}."
+                f"\nNo organisations found for "
+                f"{category}."
             )
 
             continue
@@ -1478,7 +1972,7 @@ def main():
         total_successful += successful
         total_failed += failed
 
-    # Final terminal report.
+    # Final report.
     print("\n")
     print("=" * 65)
     print("LOGO EXTRACTION COMPLETED")
@@ -1497,7 +1991,7 @@ def main():
     )
 
     print(
-        f"Input JSON used: {INPUT_JSON}"
+        f"Input JSON: {INPUT_JSON}"
     )
 
     print(
@@ -1506,7 +2000,7 @@ def main():
 
 
 # ============================================================
-# 25. SCRIPT ENTRY POINT
+# 31. SCRIPT ENTRY POINT
 # ============================================================
 
 if __name__ == "__main__":
