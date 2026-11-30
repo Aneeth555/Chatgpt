@@ -1,847 +1,1513 @@
-"""
-File: pptx_generation/logo_extractor.py
 
-Extract company, GTM partner, customer and competitor logos.
-Save images in category folders and write a separate JSON containing
-the resolved website and logo_path for each entry.
-
-Logo-selection policy:
-1. Explicit local logo_path.
-2. Explicit logo_url.
-3. Matching Organisation JSON-LD logo.
-4. Header images explicitly identified as logos.
-No generic favicon or Apple touch icon fallback.
-No Wikidata lookup (avoids rate limits and unreliable matches).
-
-The original input JSON is never modified.
-"""
+# ============================================================
+# FILE: pptx_generation/logo_extractor.py
+#
+# PURPOSE:
+#   1. Read organisation names from final_one_pager.json.
+#   2. Discover and verify each organisation's official website.
+#   3. Download its logo from that official website.
+#   4. Save logos in the appropriate logo_assets folder.
+#
+# IMPORTANT:
+#   - Does NOT create any JSON files.
+#   - Does NOT modify final_one_pager.json.
+#   - Does NOT use third-party logo websites.
+#   - Does NOT require company_domains.json.
+# ============================================================
 
 from __future__ import annotations
 
-import argparse
-import hashlib
+import base64
+import html
 import json
-import os
 import re
-import shutil
-from io import BytesIO
+import time
+
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import (
+    urljoin,
+    urlparse,
+    parse_qs,
+    unquote,
+)
 
 import requests
+
 from bs4 import BeautifulSoup
 from PIL import Image, ImageChops
 
 
 # ============================================================
-# 1. CONFIGURATION
+# 1. PROJECT PATHS
 # ============================================================
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+INPUT_JSON = (
+    BASE_DIR
+    / "output"
+    / "final_one_pager.json"
+)
+
+LOGO_DIR = BASE_DIR / "logo_assets"
+
+FOLDERS = {
+    "company": LOGO_DIR / "company",
+    "gtm_partners": LOGO_DIR / "gtm_partners",
+    "customers": LOGO_DIR / "customers",
+    "competitors": LOGO_DIR / "competitors",
+}
+
+MAX_LOGOS_PER_CATEGORY = 4
+
+REQUEST_TIMEOUT = 20
+
+MAX_DOWNLOAD_SIZE = 10 * 1024 * 1024
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/120.0 Safari/537.36"
+    "Chrome/131.0.0.0 Safari/537.36"
 )
 
-MAX_BYTES = 6_000_000
-MIN_SIDE = 24
-REQUEST_TIMEOUT = 15
-
-LOGO_SUBFOLDERS = {
-    "company_logo": "company",
-    "gtm_partners": "gtm_partners",
-    "key_customers": "customers",
-    "competitors": "competitors",
+HEADERS = {
+    "User-Agent": USER_AGENT,
+    "Accept": (
+        "text/html,application/xhtml+xml,"
+        "application/xml,image/avif,image/webp,"
+        "image/apng,*/*;q=0.8"
+    ),
 }
-
-ROWS = {
-    "gtm_partners": ["gtm_partners", "gtm_partner", "partners"],
-    "key_customers": ["key_customers", "customers"],
-    "competitors": ["competitors", "main_competitors"],
-}
-
-ROW_LABELS = {
-    "gtm_partners": "GTM Partners",
-    "key_customers": "Key Customers",
-    "competitors": "Main Competitors",
-}
-
-NOT_A_NAME = {
-    "", "none", "n/a", "na", "null", "unknown",
-    "not available", "not specified", "etc", "others",
-}
-
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 
 
 # ============================================================
-# 2. BASIC HELPERS
+# 2. SESSION
 # ============================================================
 
-def log(message: str) -> None:
-    print(message)
+SESSION = requests.Session()
+SESSION.headers.update(HEADERS)
 
 
-def slug(text: str) -> str:
-    text = str(text or "").strip().lower()
-    text = re.sub(r"[^a-z0-9]+", "_", text).strip("_")
-    return text or "unknown_logo"
+# ============================================================
+# 3. CREATE REQUIRED FOLDERS
+# ============================================================
+
+def create_logo_folders():
+
+    for folder in FOLDERS.values():
+        folder.mkdir(
+            parents=True,
+            exist_ok=True
+        )
 
 
-def normalise_name(text: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", str(text or "").lower())
+# ============================================================
+# 4. READ ORIGINAL JSON
+# ============================================================
+
+def load_one_pager():
+
+    if not INPUT_JSON.exists():
+        raise FileNotFoundError(
+            f"Input JSON not found: {INPUT_JSON}"
+        )
+
+    with INPUT_JSON.open(
+        "r",
+        encoding="utf-8"
+    ) as file:
+
+        return json.load(file)
 
 
-def clean_name(value) -> str | None:
+# ============================================================
+# 5. NORMALISE ORGANISATION NAMES
+# ============================================================
+
+def slugify(name: str) -> str:
+
+    name = name.strip().lower()
+
+    name = re.sub(
+        r"[^a-z0-9]+",
+        "_",
+        name
+    )
+
+    return name.strip("_")
+
+
+def clean_name(value):
+
     if value is None:
         return None
-    name = str(value).strip()
-    if name.lower() in NOT_A_NAME:
-        return None
-    return name
+
+    if isinstance(value, str):
+
+        value = value.strip()
+
+        return value if value else None
+
+    if isinstance(value, dict):
+
+        for key in (
+            "name",
+            "company_name",
+            "partner_name",
+            "customer_name",
+            "competitor_name",
+            "title",
+        ):
+
+            result = clean_name(value.get(key))
+
+            if result:
+                return result
+
+    return None
 
 
-def normalise_url(url: str | None) -> str | None:
+# ============================================================
+# 6. FIND COMPANY SECTION
+# ============================================================
+
+def get_company_section(data):
+
+    company = data.get("company")
+
+    if isinstance(company, dict):
+        return company
+
+    return data
+
+
+# ============================================================
+# 7. EXTRACT ORGANISATIONS FROM JSON
+# ============================================================
+
+def extract_organisations(data):
+
+    company = get_company_section(data)
+
+    result = {
+        "company": [],
+        "gtm_partners": [],
+        "customers": [],
+        "competitors": [],
+    }
+
+    # --------------------------------------------------------
+    # Company
+    # --------------------------------------------------------
+
+    company_name = clean_name(
+        company.get("company_name")
+    )
+
+    if company_name:
+
+        result["company"].append({
+            "name": company_name,
+            "website": company.get("website"),
+        })
+
+    # --------------------------------------------------------
+    # GTM partners
+    # --------------------------------------------------------
+
+    gtm_entries = company.get(
+        "gtm_partners",
+        []
+    )
+
+    # Support alternative field names.
+    if not gtm_entries:
+        gtm_entries = company.get(
+            "gtm_partner",
+            []
+        )
+
+    result["gtm_partners"] = normalise_entries(
+        gtm_entries
+    )[:MAX_LOGOS_PER_CATEGORY]
+
+    # --------------------------------------------------------
+    # Customers
+    # --------------------------------------------------------
+
+    customer_entries = company.get(
+        "key_customers",
+        []
+    )
+
+    if not customer_entries:
+        customer_entries = company.get(
+            "customers",
+            []
+        )
+
+    result["customers"] = normalise_entries(
+        customer_entries
+    )[:MAX_LOGOS_PER_CATEGORY]
+
+    # --------------------------------------------------------
+    # Competitors
+    # --------------------------------------------------------
+
+    competitor_entries = company.get(
+        "competitors",
+        []
+    )
+
+    if not competitor_entries:
+        competitor_entries = company.get(
+            "main_competitors",
+            []
+        )
+
+    result["competitors"] = normalise_entries(
+        competitor_entries
+    )[:MAX_LOGOS_PER_CATEGORY]
+
+    return result
+
+
+def normalise_entries(entries):
+
+    if entries is None:
+        return []
+
+    if isinstance(entries, str):
+
+        entries = [
+            item.strip()
+            for item in entries.split(",")
+            if item.strip()
+        ]
+
+    elif isinstance(entries, dict):
+
+        entries = [entries]
+
+    elif not isinstance(entries, list):
+
+        return []
+
+    output = []
+
+    for entry in entries:
+
+        name = clean_name(entry)
+
+        if not name:
+            continue
+
+        website = None
+
+        if isinstance(entry, dict):
+            website = entry.get("website")
+
+        output.append({
+            "name": name,
+            "website": website,
+        })
+
+    return output
+
+
+# ============================================================
+# 8. URL HELPERS
+# ============================================================
+
+def normalise_url(url):
+
     if not url:
         return None
+
     url = str(url).strip()
+
     if not url:
         return None
-    if url.startswith("//"):
-        url = "https:" + url
+
     if not url.startswith(("http://", "https://")):
         url = "https://" + url
-    return url.rstrip("/")
+
+    try:
+        parsed = urlparse(url)
+
+        if not parsed.hostname:
+            return None
+
+        if parsed.scheme not in ("http", "https"):
+            return None
+
+        return url
+
+    except Exception:
+        return None
 
 
-def domain_of(url: str) -> str:
-    if not url:
+def get_domain(url):
+
+    try:
+        hostname = urlparse(url).hostname or ""
+
+        return hostname.lower().removeprefix("www.")
+
+    except Exception:
         return ""
-    parsed = urlparse(normalise_url(url) or "")
-    return parsed.netloc.lower().removeprefix("www.")
-
-
-def file_hash(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 # ============================================================
-# 3. HTTP AND IMAGE PROCESSING
+# 9. SEARCH RESULT URL EXTRACTION
 # ============================================================
 
-def http_get(url: str, timeout: int = REQUEST_TIMEOUT) -> bytes | None:
-    try:
-        response = requests.get(
-            url,
-            headers={"User-Agent": USER_AGENT},
-            timeout=timeout,
-            stream=True,
-            allow_redirects=True,
-        )
-        response.raise_for_status()
+def extract_search_result_url(href):
 
-        content = bytearray()
-        for chunk in response.iter_content(chunk_size=8192):
-            if not chunk:
-                continue
-            content.extend(chunk)
-            if len(content) > MAX_BYTES:
-                log(f"Skipped oversized file: {url}")
-                return None
-
-        return bytes(content)
-
-    except requests.RequestException as exc:
-        log(f"Request failed: {url} ({exc})")
+    if not href:
         return None
 
+    href = html.unescape(href)
 
-def svg_to_png(data: bytes) -> bytes | None:
-    try:
-        import cairosvg
-        return cairosvg.svg2png(bytestring=data)
-    except ImportError:
-        log("CairoSVG is not installed; cannot process SVG.")
-    except Exception as exc:
-        log(f"SVG conversion failed: {exc}")
-    return None
+    parsed = urlparse(href)
 
+    # DuckDuckGo redirects may contain the real URL
+    # in the "uddg" query parameter.
 
-def trim_image(image: Image.Image) -> Image.Image:
-    image = image.convert("RGBA")
+    query = parse_qs(parsed.query)
 
-    alpha_bbox = image.getchannel("A").getbbox()
-    if alpha_bbox:
-        image = image.crop(alpha_bbox)
+    if "uddg" in query:
 
-    # Trim a uniform border only when there is visible content.
-    background = Image.new("RGBA", image.size, image.getpixel((0, 0)))
-    difference = ImageChops.difference(image, background)
-    bbox = difference.getbbox()
-    if bbox:
-        image = image.crop(bbox)
+        href = unquote(query["uddg"][0])
 
-    return image
+    elif href.startswith("//"):
 
+        href = "https:" + href
 
-def normalise_image(data: bytes) -> Image.Image | None:
-    if not data:
+    elif not href.startswith(("http://", "https://")):
+
         return None
 
-    try:
-        if b"<svg" in data[:2000].lower():
-            converted = svg_to_png(data)
-            if converted is None:
-                return None
-            data = converted
-
-        image = Image.open(BytesIO(data))
-        image.load()
-
-        # Reject animated files and tiny icons.
-        if getattr(image, "is_animated", False):
-            image.seek(0)
-
-        image = image.convert("RGBA")
-        if image.width < MIN_SIDE or image.height < MIN_SIDE:
-            return None
-
-        image = trim_image(image)
-        if image.width < MIN_SIDE or image.height < MIN_SIDE:
-            return None
-
-        return image
-
-    except Exception as exc:
-        log(f"Image processing failed: {exc}")
-        return None
-
-
-def save_normalised_image(image: Image.Image, destination: Path) -> Path:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    image.save(destination, format="PNG", optimize=True)
-    return destination
-# ============================================================
-# 4. JSON-LD LOGO DISCOVERY
-# ============================================================
-
-def extract_jsonld_logos(soup, company_name: str) -> list[str]:
-    """
-    Accept JSON-LD logo only when its entity name matches the
-    organisation being processed.
-    """
-    results = []
-    target = normalise_name(company_name)
-
-    def inspect(item):
-        if isinstance(item, list):
-            for child in item:
-                inspect(child)
-            return
-
-        if not isinstance(item, dict):
-            return
-
-        entity_type = item.get("@type", "")
-        if isinstance(entity_type, list):
-            entity_type = " ".join(map(str, entity_type))
-        entity_type = str(entity_type).lower()
-
-        entity_name = normalise_name(item.get("name", ""))
-        is_org = any(
-            marker in entity_type
-            for marker in ("organization", "corporation", "localbusiness")
-        )
-
-        # Require a meaningful name match. Do not accept a logo
-        # belonging to another organisation embedded in the page.
-        if is_org and entity_name and (
-            entity_name == target
-            or entity_name in target
-            or target in entity_name
-        ):
-            logo = item.get("logo")
-            if isinstance(logo, str):
-                results.append(logo)
-            elif isinstance(logo, dict):
-                candidate = logo.get("url") or logo.get("contentUrl")
-                if candidate:
-                    results.append(candidate)
-
-        for value in item.values():
-            if isinstance(value, (dict, list)):
-                inspect(value)
-
-    for script in soup.find_all("script", type="application/ld+json"):
-        try:
-            payload = json.loads(script.string or script.get_text())
-            inspect(payload)
-        except (json.JSONDecodeError, TypeError):
-            continue
-
-    return list(dict.fromkeys(results))
+    return normalise_url(href)
 
 
 # ============================================================
-# 5. CANDIDATE LOGO DISCOVERY
+# 10. DISCOVER OFFICIAL WEBSITE
 # ============================================================
 
-def candidate_urls(
-    website: str,
-    company_name: str,
-    fetch=http_get,
-) -> list[str]:
-    """
-    Candidate order:
-      1. Matching organisation JSON-LD logo.
-      2. Header/nav images explicitly marked as a logo.
+def discover_website(name):
 
-    Generic favicons, touch icons, banners and arbitrary page images
-    are deliberately not used as fallbacks.
-    """
-    website = normalise_url(website)
-    if not website:
-        return []
+    print(
+        f"\nSearching official website: {name}"
+    )
 
-    html = fetch(website)
-    if not html:
-        return []
+    search_queries = [
+        f"{name} official website",
+        f"{name} company official site",
+    ]
 
-    soup = BeautifulSoup(html, "html.parser")
     candidates = []
 
-    def add_candidate(value):
-        if not value:
-            return
-        full_url = urljoin(website + "/", str(value).strip())
-        if full_url not in candidates:
-            candidates.append(full_url)
+    for query in search_queries:
 
-    for logo in extract_jsonld_logos(soup, company_name):
-        add_candidate(logo)
+        try:
 
-    for img in soup.find_all("img"):
-        src = (
-            img.get("src")
-            or img.get("data-src")
-            or img.get("data-lazy-src")
-            or img.get("data-original")
-        )
-        if not src:
-            continue
+            response = SESSION.get(
+                "https://html.duckduckgo.com/html/",
+                params={"q": query},
+                timeout=REQUEST_TIMEOUT,
+            )
 
-        description = " ".join([
-            str(img.get("alt", "")),
-            " ".join(img.get("class", []))
-                if isinstance(img.get("class"), list)
-                else str(img.get("class", "")),
-            str(img.get("id", "")),
-            str(img.get("title", "")),
-            str(src),
-        ]).lower()
+            response.raise_for_status()
 
-        if "logo" not in description:
-            continue
+            soup = BeautifulSoup(
+                response.text,
+                "html.parser"
+            )
 
-        # Only accept images in a header or navigation region.
-        parent = img
-        in_header = False
-        for _ in range(7):
-            if parent is None:
+            for link in soup.select(
+                "a.result__a"
+            ):
+
+                url = extract_search_result_url(
+                    link.get("href")
+                )
+
+                if url:
+                    candidates.append(url)
+
+            if candidates:
                 break
-            if getattr(parent, "name", None) in ("header", "nav"):
-                in_header = True
-                break
-            parent = getattr(parent, "parent", None)
 
-        if in_header:
-            add_candidate(src)
+        except requests.RequestException as error:
 
-    return candidates
+            print(
+                f"Search attempt failed: {error}"
+            )
 
+        time.sleep(1)
 
-# ============================================================
-# 6. LOGO RETRIEVAL
-# ============================================================
+    # Remove duplicate domains.
+    unique = {}
 
-def get_logo(
-    entry,
-    cache_dir: Path,
-    base_dir: Path,
-    fetch=http_get,
-    refresh: bool = False,
-) -> Path | None:
-    if isinstance(entry, str):
-        entry = {"name": entry}
-    if not isinstance(entry, dict):
-        return None
+    for url in candidates:
 
-    name = clean_name(entry.get("name") or entry.get("company_name"))
-    if not name:
-        return None
+        domain = get_domain(url)
 
-    cache_dir.mkdir(parents=True, exist_ok=True)
+        if domain:
+            unique[domain] = url
 
-    # A manually supplied local file has highest priority.
-    local_logo = entry.get("logo_path")
-    if local_logo:
-        local_path = Path(local_logo)
-        if not local_path.is_absolute():
-            local_path = base_dir / local_path
+    candidates = list(unique.values())
 
-        if local_path.is_file():
-            try:
-                image = Image.open(local_path)
-                image.load()
-                image = trim_image(image)
-                destination = cache_dir / f"{slug(name)}_manual.png"
-                return save_normalised_image(image, destination)
-            except Exception as exc:
-                log(f"Could not read local logo {local_path}: {exc}")
+    # Never consider known third-party platforms
+    # as the organisation's official website.
 
-    website = normalise_url(
-        entry.get("website")
-        or entry.get("company_website")
-        or entry.get("official_website")
-        or entry.get("website_url")
+    blocked_domains = (
+        "linkedin.com",
+        "facebook.com",
+        "instagram.com",
+        "x.com",
+        "twitter.com",
+        "youtube.com",
+        "wikipedia.org",
+        "crunchbase.com",
+        "bloomberg.com",
+        "zoominfo.com",
+        "pitchbook.com",
+        "tracxn.com",
+        "glassdoor.com",
+        "indeed.com",
+        "duckduckgo.com",
+        "google.com",
+        "bing.com",
     )
-    logo_url = entry.get("logo_url")
 
-    if not logo_url and not website:
-        log(f"No verified website or logo URL for {name}")
-        return None
+    candidates = [
+        url
+        for url in candidates
+        if not any(
+            get_domain(url) == blocked
+            or get_domain(url).endswith("." + blocked)
+            for blocked in blocked_domains
+        )
+    ]
 
-    cache_key = file_hash(str(logo_url or website))
-    cached_file = cache_dir / f"{cache_key}.png"
+    # Verify candidates against the organisation name.
+    for url in candidates:
 
-    if cached_file.exists() and not refresh:
-        return cached_file
+        if verify_official_website(url, name):
 
-    # Explicit logo URL is trusted as user-provided input.
-    if logo_url:
-        data = fetch(logo_url)
-        image = normalise_image(data) if data else None
-        if image:
-            return save_normalised_image(image, cached_file)
-        log(f"Explicit logo URL could not be used for {name}")
+            print(
+                f"Official website found: {url}"
+            )
 
-    if not website:
-        return None
+            return url
 
-    urls = candidate_urls(website, name, fetch=fetch)
-
-    for candidate in urls:
-        data = fetch(candidate)
-        image = normalise_image(data) if data else None
-        if image:
-            log(f"Logo candidate for {name}: {candidate}")
-            return save_normalised_image(image, cached_file)
-
-    log(f"No suitable logo candidate found for {name}")
-    return None
-
-# ============================================================
-# 7. JSON FIELD HELPERS
-# ============================================================
-
-def find_field(data: dict, keys: list[str]):
-    if not isinstance(data, dict):
-        return None
-
-    for key in keys:
-        if key in data and data[key] is not None:
-            return data[key]
-
-    for value in data.values():
-        if isinstance(value, dict):
-            for key in keys:
-                if key in value and value[key] is not None:
-                    return value[key]
+    print(
+        f"Could not verify an official website for: {name}"
+    )
 
     return None
 
 
-def split_entries(value) -> list[dict]:
-    if value is None:
-        return []
+# ============================================================
+# 11. VERIFY OFFICIAL WEBSITE
+# ============================================================
 
-    if isinstance(value, list):
-        entries = value
-    elif isinstance(value, dict):
-        entries = [value]
-    elif isinstance(value, str):
-        value = value.strip()
-        if not value or value.lower() in NOT_A_NAME:
-            return []
-        entries = re.split(r"[,;\n]+", value)
-    else:
-        return []
+def verify_official_website(url, organisation_name):
+
+    try:
+
+        response = SESSION.get(
+            url,
+            timeout=REQUEST_TIMEOUT,
+            allow_redirects=True,
+        )
+
+        response.raise_for_status()
+
+        if "text/html" not in response.headers.get(
+            "Content-Type",
+            ""
+        ).lower():
+
+            return False
+
+        soup = BeautifulSoup(
+            response.text,
+            "html.parser"
+        )
+
+        title = (
+            soup.title.get_text(" ", strip=True)
+            if soup.title
+            else ""
+        )
+
+        metadata = []
+
+        for tag in soup.find_all("meta"):
+
+            content = tag.get("content")
+
+            if content:
+                metadata.append(content)
+
+        site_text = " ".join(
+            [title] + metadata
+        ).lower()
+
+        target = organisation_name.lower()
+
+        target_words = set(
+            re.findall(r"[a-z0-9]+", target)
+        )
+
+        site_words = set(
+            re.findall(r"[a-z0-9]+", site_text)
+        )
+
+        # Match organisation name against website metadata.
+        if target and target in site_text:
+            return True
+
+        # Allow meaningful multiword matches.
+        meaningful_words = {
+            word
+            for word in target_words
+            if len(word) > 2
+        }
+
+        if meaningful_words:
+
+            matched = meaningful_words.intersection(
+                site_words
+            )
+
+            if len(matched) == len(meaningful_words):
+                return True
+
+        # Also compare organisation name with domain.
+        domain = get_domain(
+            response.url
+        )
+
+        domain_words = set(
+            re.findall(r"[a-z0-9]+", domain)
+        )
+
+        if meaningful_words.intersection(domain_words):
+            return True
+
+        return False
+
+    except requests.RequestException:
+        return False
+
+# ============================================================
+# 12. CHECK WHETHER AN IMAGE BELONGS TO OFFICIAL DOMAIN
+# ============================================================
+
+def is_official_domain(image_url, website_url):
+
+    image_domain = get_domain(image_url)
+    website_domain = get_domain(website_url)
+
+    if not image_domain or not website_domain:
+        return False
+
+    return (
+        image_domain == website_domain
+        or image_domain.endswith("." + website_domain)
+    )
+
+
+# ============================================================
+# 13. EXTRACT JSON-LD LOGOS
+# ============================================================
+
+def extract_jsonld_logos(soup):
 
     results = []
-    seen = set()
 
-    for item in entries:
-        if isinstance(item, dict):
-            name = clean_name(
-                item.get("name")
-                or item.get("company_name")
-                or item.get("partner_name")
-                or item.get("customer_name")
-                or item.get("competitor_name")
+    for script in soup.find_all(
+        "script",
+        type="application/ld+json"
+    ):
+
+        try:
+
+            data = json.loads(
+                script.string or script.get_text()
             )
-            if not name:
-                continue
-            cleaned = dict(item)
-            cleaned["name"] = name
-        else:
-            name = clean_name(item)
-            if not name:
-                continue
-            cleaned = {"name": name}
 
-        key = normalise_name(name)
-        if key in seen:
+        except Exception:
             continue
-        seen.add(key)
-        results.append(cleaned)
+
+        def inspect_jsonld(item):
+
+            if isinstance(item, list):
+
+                for child in item:
+                    inspect_jsonld(child)
+
+            elif isinstance(item, dict):
+
+                item_type = item.get("@type", "")
+
+                if isinstance(item_type, list):
+                    item_type = " ".join(item_type)
+
+                if any(
+                    word in str(item_type).lower()
+                    for word in (
+                        "organization",
+                        "corporation",
+                        "brand",
+                        "localbusiness",
+                    )
+                ):
+
+                    logo = item.get("logo")
+
+                    if isinstance(logo, str):
+                        results.append(logo)
+
+                    elif isinstance(logo, dict):
+
+                        content_url = (
+                            logo.get("contentUrl")
+                            or logo.get("url")
+                        )
+
+                        if content_url:
+                            results.append(content_url)
+
+                for value in item.values():
+
+                    if isinstance(value, (dict, list)):
+                        inspect_jsonld(value)
+
+        inspect_jsonld(data)
 
     return results
 
 
 # ============================================================
-# 8. MANUAL WEBSITE OVERRIDES
+# 14. IDENTIFY LOGO-RELATED HTML ELEMENTS
 # ============================================================
 
-def load_domain_overrides(path: Path | None) -> dict:
-    if not path or not path.exists():
-        return {}
+def element_looks_like_logo(element):
 
-    try:
-        with open(path, "r", encoding="utf-8") as file:
-            data = json.load(file)
-        return data if isinstance(data, dict) else {}
-    except Exception as exc:
-        log(f"Could not read domain overrides: {exc}")
-        return {}
+    attributes = [
+        element.get("id", ""),
+        element.get("class", ""),
+        element.get("alt", ""),
+        element.get("title", ""),
+        element.get("aria-label", ""),
+    ]
 
+    text = " ".join(
+        str(value)
+        for value in attributes
+    ).lower()
 
-def get_override_website(name: str, overrides: dict) -> str | None:
-    target = normalise_name(name)
-
-    for key, value in overrides.items():
-        if normalise_name(key) != target:
-            continue
-
-        if isinstance(value, dict):
-            value = value.get("website") or value.get("url")
-
-        if isinstance(value, str):
-            return normalise_url(value)
-
-    return None
+    return "logo" in text
 
 
-def resolve_website(
-    name: str,
-    supplied_website: str | None = None,
-    overrides: dict | None = None,
-) -> str | None:
-    """
-    No automatic search engine or Wikidata lookup is performed.
-    Use the website from the source JSON, then manual overrides.
-    """
-    website = normalise_url(supplied_website)
-    if website:
-        return website
+def element_is_in_header(element):
 
-    return get_override_website(name, overrides or {})
+    for parent in [element] + list(element.parents):
+
+        if getattr(parent, "name", None) in (
+            "header",
+            "nav",
+        ):
+            return True
+
+    return False
 
 
 # ============================================================
-# 9. BUILD LOGO ENTRIES
+# 15. EXTRACT IMAGE URLS FROM HTML
 # ============================================================
 
-def build_logo_entries(schema: dict, max_per_row: int = 4) -> list[dict]:
-    entries = []
+def extract_html_image_candidates(soup, website_url):
 
-    company_data = schema.get("company", {})
-    if not isinstance(company_data, dict):
-        company_data = {}
+    candidates = []
 
-    company_name = clean_name(
-        company_data.get("company_name") or schema.get("company_name")
-    )
+    # --------------------------------------------------------
+    # A. JSON-LD logos
+    # --------------------------------------------------------
 
-    if company_name:
-        entries.append({
-            "name": company_name,
-            "row": "company_logo",
-            "website": (
-                company_data.get("website")
-                or company_data.get("company_website")
-                or company_data.get("official_website")
-            ),
-            "logo_url": company_data.get("logo_url"),
-            "logo_path": company_data.get("logo_path"),
-        })
+    for image_url in extract_jsonld_logos(soup):
 
-    for row, keys in ROWS.items():
-        value = find_field(schema, keys)
-        category_entries = split_entries(value)
+        candidates.append((
+            1,
+            urljoin(website_url, image_url)
+        ))
 
-        if len(category_entries) > max_per_row:
-            log(
-                f"{ROW_LABELS[row]}: Only the first "
-                f"{max_per_row} entries will be processed."
+    # --------------------------------------------------------
+    # B. Images explicitly identified as logos
+    # --------------------------------------------------------
+
+    for image in soup.find_all("img"):
+
+        if element_looks_like_logo(image):
+
+            image_url = (
+                image.get("src")
+                or image.get("data-src")
+                or image.get("data-lazy-src")
+                or image.get("data-original")
             )
 
-        for item in category_entries[:max_per_row]:
-            entries.append({
-                "name": item["name"],
-                "row": row,
-                "website": (
-                    item.get("website")
-                    or item.get("company_website")
-                    or item.get("official_website")
-                    or item.get("website_url")
-                ),
-                "logo_url": item.get("logo_url"),
-                "logo_path": item.get("logo_path"),
-            })
+            if image_url:
 
-    return entries
+                candidates.append((
+                    2,
+                    urljoin(website_url, image_url)
+                ))
 
+            # Handle responsive image attributes.
+            srcset = image.get("srcset")
 
-# ============================================================
-# 10. MAIN BATCH PROCESS
-# ============================================================
+            if srcset:
 
-def run_batch(
-    schema_path: Path,
-    out_path: Path,
-    logo_dir: Path,
-    company_website: str | None = None,
-    domains_file: Path | None = None,
-    max_per_row: int = 4,
-    refresh: bool = False,
-    fetch=http_get,
-) -> None:
-    schema_path = schema_path.resolve()
-    out_path = out_path.resolve()
-    logo_dir = logo_dir.resolve()
+                first_url = srcset.split(",")[0].strip().split()[0]
 
-    if not schema_path.exists():
-        raise FileNotFoundError(f"Input JSON not found: {schema_path}")
+                candidates.append((
+                    3,
+                    urljoin(website_url, first_url)
+                ))
 
-    with open(schema_path, "r", encoding="utf-8") as file:
-        schema = json.load(file)
+    # --------------------------------------------------------
+    # C. Logo images inside header/navigation
+    # --------------------------------------------------------
 
-    if not isinstance(schema, dict):
-        raise ValueError("Input JSON must contain a JSON object.")
+    for image in soup.find_all("img"):
 
-    output_schema = json.loads(json.dumps(schema))
+        if element_is_in_header(image):
 
-    logo_dir.mkdir(parents=True, exist_ok=True)
-    for folder in LOGO_SUBFOLDERS.values():
-        (logo_dir / folder).mkdir(parents=True, exist_ok=True)
+            image_url = (
+                image.get("src")
+                or image.get("data-src")
+                or image.get("data-lazy-src")
+            )
 
-    cache_dir = logo_dir / ".cache"
-    cache_dir.mkdir(parents=True, exist_ok=True)
+            if image_url:
 
-    overrides = load_domain_overrides(domains_file)
-    entries = build_logo_entries(schema, max_per_row=max_per_row)
+                candidates.append((
+                    4,
+                    urljoin(website_url, image_url)
+                ))
 
-    if not entries:
-        log("No company or related organisation names found.")
-        return
+    # --------------------------------------------------------
+    # D. Inline SVG elements
+    # --------------------------------------------------------
 
-    log("\nStarting logo extraction...")
-    log(f"Total logo entries: {len(entries)}")
+    for svg in soup.find_all("svg"):
 
-    company_output = output_schema.setdefault("company", {})
-    if not isinstance(company_output, dict):
-        raise ValueError("'company' section must be a JSON object.")
+        if (
+            element_looks_like_logo(svg)
+            or element_is_in_header(svg)
+        ):
 
-    # Replace only the logo metadata in the output copy.
-    company_output["company_logo"] = None
-    for row in ROWS:
-        company_output[row] = []
+            candidates.append((
+                1,
+                ("INLINE_SVG", str(svg))
+            ))
 
-    for entry in entries:
-        name = entry["name"]
-        row = entry["row"]
+    # --------------------------------------------------------
+    # E. SVG files referenced by image elements
+    # --------------------------------------------------------
 
-        log("\n" + "-" * 50)
-        log(f"Processing: {name}")
+    for image in soup.find_all("img"):
 
-        supplied_website = entry.get("website")
-        if row == "company_logo" and company_website:
-            supplied_website = company_website
-
-        website = resolve_website(
-            name=name,
-            supplied_website=supplied_website,
-            overrides=overrides,
+        image_url = (
+            image.get("src")
+            or image.get("data-src")
         )
 
-        if website:
-            log(f"Website: {website}")
-        else:
-            log(f"No website supplied or manually mapped for {name}")
+        if image_url and ".svg" in image_url.lower():
 
-        logo_entry = {
-            "name": name,
-            "website": website,
-            "logo_url": entry.get("logo_url"),
-            "logo_path": entry.get("logo_path"),
-        }
+            if (
+                element_looks_like_logo(image)
+                or element_is_in_header(image)
+            ):
 
-        # A local logo path may be relative to the input JSON directory.
-        cached_logo = get_logo(
-            entry=logo_entry,
-            cache_dir=cache_dir,
-            base_dir=schema_path.parent,
-            fetch=fetch,
-            refresh=refresh,
+                candidates.append((
+                    2,
+                    urljoin(website_url, image_url)
+                ))
+
+    # --------------------------------------------------------
+    # F. CSS background images on logo elements
+    # --------------------------------------------------------
+
+    for element in soup.find_all(
+        style=True
+    ):
+
+        if not (
+            element_looks_like_logo(element)
+            or element_is_in_header(element)
+        ):
+            continue
+
+        style = element.get("style", "")
+
+        matches = re.findall(
+            r"background(?:-image)?\s*:[^;]*?url\(['\"]?(.*?)['\"]?\)",
+            style,
+            flags=re.IGNORECASE,
         )
 
-        final_logo_path = None
+        for image_url in matches:
 
-        if cached_logo and cached_logo.exists():
-            folder = logo_dir / LOGO_SUBFOLDERS[row]
-            folder.mkdir(parents=True, exist_ok=True)
-            destination = folder / f"{slug(name)}.png"
+            if image_url.startswith("data:"):
+                candidates.append((
+                    2,
+                    image_url
+                ))
 
-            if cached_logo.resolve() != destination.resolve():
-                shutil.copyfile(cached_logo, destination)
+            else:
+                candidates.append((
+                    3,
+                    urljoin(website_url, image_url)
+                ))
 
-            final_logo_path = Path(
-                os.path.relpath(destination, out_path.parent)
-            ).as_posix()
+    # --------------------------------------------------------
+    # G. CSS files linked from the official website
+    # --------------------------------------------------------
 
-            log(f"Saved logo: {destination}")
-        else:
-            log(f"Logo unavailable: {name}")
+    for stylesheet in soup.find_all(
+        "link",
+        rel=lambda value: value and "stylesheet" in value
+    ):
 
-        result_entry = {
-            "name": name,
-            "website": website,
-            "logo_path": final_logo_path,
-        }
-
-        if row == "company_logo":
-            company_output["company_logo"] = result_entry
-        else:
-            company_output[row].append(result_entry)
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as file:
-        json.dump(output_schema, file, indent=4, ensure_ascii=False)
-
-    log("\n" + "=" * 55)
-    log("LOGO EXTRACTION COMPLETED")
-    log("=" * 55)
-
-    company_logo = company_output.get("company_logo")
-    log(
-        "Company logo: "
-        + (
-            "Found"
-            if company_logo and company_logo.get("logo_path")
-            else "Not found"
+        css_url = urljoin(
+            website_url,
+            stylesheet.get("href", "")
         )
+
+        if not is_official_domain(css_url, website_url):
+            continue
+
+        try:
+
+            response = SESSION.get(
+                css_url,
+                timeout=REQUEST_TIMEOUT
+            )
+
+            if response.status_code != 200:
+                continue
+
+            css_text = response.text
+
+            # Only consider CSS rules that contain "logo".
+            for rule in re.findall(
+                r"([^{}]*logo[^{}]*)\{([^{}]*)\}",
+                css_text,
+                flags=re.IGNORECASE,
+            ):
+
+                css_body = rule[1]
+
+                urls = re.findall(
+                    r"url\(['\"]?(.*?)['\"]?\)",
+                    css_body,
+                    flags=re.IGNORECASE,
+                )
+
+                for image_url in urls:
+
+                    if image_url.startswith("data:"):
+                        candidates.append((
+                            2,
+                            image_url
+                        ))
+
+                    else:
+                        candidates.append((
+                            3,
+                            urljoin(css_url, image_url)
+                        ))
+
+        except requests.RequestException:
+            continue
+
+    # --------------------------------------------------------
+    # Sort by priority and remove duplicates
+    # --------------------------------------------------------
+
+    candidates.sort(
+        key=lambda item: item[0]
     )
 
-    for row in ROWS:
-        items = company_output.get(row, [])
-        found = sum(1 for item in items if item.get("logo_path"))
-        log(f"{ROW_LABELS[row]}: {found}/{len(items)} logos found")
+    unique = []
+    seen = set()
 
-    log(f"\nLogo folder: {logo_dir}")
-    log(f"Output JSON: {out_path}")
-    log("=" * 55)
+    for priority, value in candidates:
+
+        if isinstance(value, tuple):
+            key = value[1][:500]
+        else:
+            key = value
+
+        if key not in seen:
+
+            seen.add(key)
+
+            unique.append((
+                priority,
+                value
+            ))
+
+    return unique
 
 
 # ============================================================
-# 11. PROJECT PATHS AND COMMAND LINE
+# 16. DOWNLOAD IMAGE BYTES
 # ============================================================
 
-BASE_DIR = Path(__file__).resolve().parent.parent
+def download_image_bytes(image_url, website_url):
 
-INPUT_JSON = BASE_DIR / "output" / "final one pager.json"
-OUTPUT_JSON = BASE_DIR / "output" / "final one pager_with_logos.json"
-LOGO_DIR = BASE_DIR / "logo_assets"
-DOMAINS_FILE = BASE_DIR / "company_domains.json"
+    if image_url.startswith("data:"):
 
+        try:
+
+            header, encoded = image_url.split(",", 1)
+
+            if ";base64" in header:
+
+                return base64.b64decode(
+                    encoded
+                )
+
+            return unquote(encoded).encode("utf-8")
+
+        except Exception:
+            return None
+
+    if not is_official_domain(
+        image_url,
+        website_url
+    ):
+        return None
+
+    try:
+
+        response = SESSION.get(
+            image_url,
+            timeout=REQUEST_TIMEOUT,
+            stream=True,
+            allow_redirects=True,
+        )
+
+        response.raise_for_status()
+
+        # Do not follow redirects to third-party domains.
+        if not is_official_domain(
+            response.url,
+            website_url
+        ):
+            return None
+
+        content_type = response.headers.get(
+            "Content-Type",
+            ""
+        ).lower()
+
+        if not (
+            content_type.startswith("image/")
+            or image_url.lower().split("?")[0].endswith(
+                (".svg", ".png", ".jpg", ".jpeg", ".webp")
+            )
+        ):
+            return None
+
+        chunks = []
+        total_size = 0
+
+        for chunk in response.iter_content(
+            chunk_size=8192
+        ):
+
+            if not chunk:
+                continue
+
+            total_size += len(chunk)
+
+            if total_size > MAX_DOWNLOAD_SIZE:
+                return None
+
+            chunks.append(chunk)
+
+        return b"".join(chunks)
+
+    except requests.RequestException:
+        return None
+
+
+# ============================================================
+# 17. CONVERT SVG TO PNG
+# ============================================================
+
+def svg_to_png(svg_content):
+
+    try:
+
+        import cairosvg
+
+        return cairosvg.svg2png(
+            bytestring=svg_content.encode("utf-8"),
+            output_width=1000,
+        )
+
+    except Exception:
+        return None
+
+
+# ============================================================
+# 18. NORMALISE AND SAVE IMAGE
+# ============================================================
+
+def save_logo_image(image_bytes, output_path):
+
+    try:
+
+        from io import BytesIO
+
+        image = Image.open(
+            BytesIO(image_bytes)
+        )
+
+        image.load()
+
+        # Convert to RGBA to preserve transparency.
+        if image.mode not in ("RGBA", "LA"):
+            image = image.convert("RGBA")
+
+        else:
+            image = image.convert("RGBA")
+
+        # Trim transparent or uniform outer borders.
+        background = Image.new(
+            "RGBA",
+            image.size,
+            image.getpixel((0, 0))
+        )
+
+        difference = ImageChops.difference(
+            image,
+            background
+        )
+
+        bounding_box = difference.getbbox()
+
+        if bounding_box:
+            image = image.crop(bounding_box)
+
+        # Reject extremely small images.
+        if image.width < 20 or image.height < 20:
+            return False
+
+        image.save(
+            output_path,
+            format="PNG",
+            optimize=True,
+        )
+
+        return True
+
+    except Exception:
+        return False
+
+
+# ============================================================
+# 19. SAVE INLINE SVG
+# ============================================================
+
+def save_inline_svg(svg_content, output_path):
+
+    png_bytes = svg_to_png(
+        svg_content
+    )
+
+    if not png_bytes:
+        return False
+
+    return save_logo_image(
+        png_bytes,
+        output_path
+    )
+
+
+# ============================================================
+# 20. TRY ALL LOGO CANDIDATES
+# ============================================================
+
+def download_logo_from_website(
+    organisation_name,
+    website_url,
+    output_path,
+):
+
+    print(
+        f"Inspecting official website: {website_url}"
+    )
+
+    try:
+
+        response = SESSION.get(
+            website_url,
+            timeout=REQUEST_TIMEOUT,
+            allow_redirects=True,
+        )
+
+        response.raise_for_status()
+
+        final_website_url = response.url
+
+        if not is_official_domain(
+            final_website_url,
+            website_url
+        ):
+
+            print(
+                "Website redirected to a different domain."
+            )
+
+            return False
+
+        soup = BeautifulSoup(
+            response.text,
+            "html.parser"
+        )
+
+        candidates = extract_html_image_candidates(
+            soup,
+            final_website_url
+        )
+
+        if not candidates:
+
+            print(
+                "No logo candidates found on the website."
+            )
+
+            return False
+
+        for number, (priority, candidate) in enumerate(
+            candidates,
+            start=1
+        ):
+
+            print(
+                f"Trying logo candidate {number}..."
+            )
+
+            # Inline SVG
+            if (
+                isinstance(candidate, tuple)
+                and candidate[0] == "INLINE_SVG"
+            ):
+
+                success = save_inline_svg(
+                    candidate[1],
+                    output_path
+                )
+
+                if success:
+
+                    print(
+                        f"Downloaded logo for {organisation_name}"
+                    )
+
+                    return True
+
+                continue
+
+            # Normal image URL or data URL
+            image_bytes = download_image_bytes(
+                candidate,
+                final_website_url
+            )
+
+            if not image_bytes:
+                continue
+
+            # Handle SVG returned by an image URL.
+            if (
+                candidate.lower().split("?")[0].endswith(".svg")
+                or image_bytes.lstrip().startswith(b"<svg")
+                or b"<svg" in image_bytes[:1000]
+            ):
+
+                try:
+
+                    svg_bytes = image_bytes
+
+                    import cairosvg
+
+                    image_bytes = cairosvg.svg2png(
+                        bytestring=svg_bytes,
+                        output_width=1000,
+                    )
+
+                except Exception:
+                    continue
+
+            if save_logo_image(
+                image_bytes,
+                output_path
+            ):
+
+                print(
+                    f"Downloaded logo for {organisation_name}"
+                )
+
+                return True
+
+        print(
+            f"All logo candidates failed for {organisation_name}"
+        )
+
+        return False
+
+    except requests.RequestException as error:
+
+        print(
+            f"Website access failed: {error}"
+        )
+
+        return False
+
+# ============================================================
+# 21. GET VERIFIED WEBSITE
+# ============================================================
+
+def get_verified_website(
+    organisation_name,
+    supplied_website=None,
+):
+
+    # First try a website already present in the original
+    # JSON, if one exists. It must still be verified.
+
+    supplied_website = normalise_url(
+        supplied_website
+    )
+
+    if supplied_website:
+
+        print(
+            f"Checking supplied website for {organisation_name}"
+        )
+
+        if verify_official_website(
+            supplied_website,
+            organisation_name
+        ):
+
+            print(
+                f"Verified website: {supplied_website}"
+            )
+
+            return supplied_website
+
+    # If no website is supplied or verification fails,
+    # discover the official website automatically.
+
+    return discover_website(
+        organisation_name
+    )
+
+
+# ============================================================
+# 22. PROCESS ONE ORGANISATION
+# ============================================================
+
+def process_organisation(
+    organisation,
+    category,
+):
+
+    name = organisation.get("name")
+
+    if not name:
+        return False
+
+    folder = FOLDERS[category]
+
+    filename = slugify(name) + ".png"
+
+    output_path = folder / filename
+
+    print("\n" + "=" * 60)
+    print(f"Organisation: {name}")
+    print(f"Category: {category}")
+    print("=" * 60)
+
+    website = get_verified_website(
+        name,
+        organisation.get("website")
+    )
+
+    if not website:
+
+        print(
+            f"SKIPPED: Official website not verified for {name}"
+        )
+
+        return False
+
+    success = download_logo_from_website(
+        organisation_name=name,
+        website_url=website,
+        output_path=output_path,
+    )
+
+    if success:
+
+        print(
+            f"Saved logo: {output_path}"
+        )
+
+        return True
+
+    print(
+        f"FAILED: Could not download logo for {name}"
+    )
+
+    return False
+
+
+# ============================================================
+# 23. PROCESS CATEGORY
+# ============================================================
+
+def process_category(
+    category,
+    organisations,
+):
+
+    print("\n\n")
+    print("#" * 65)
+    print(f"PROCESSING CATEGORY: {category.upper()}")
+    print("#" * 65)
+
+    successful = 0
+    failed = 0
+
+    for organisation in organisations:
+
+        if process_organisation(
+            organisation,
+            category
+        ):
+
+            successful += 1
+
+        else:
+
+            failed += 1
+
+        # Avoid sending too many requests too quickly.
+        time.sleep(1)
+
+    print("\nCATEGORY SUMMARY")
+    print(f"Category: {category}")
+    print(f"Downloaded: {successful}")
+    print(f"Failed: {failed}")
+
+    return successful, failed
+
+
+# ============================================================
+# 24. MAIN EXECUTION
+# ============================================================
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Extract company and related organisation logos."
-    )
-    parser.add_argument(
-        "--schema",
-        type=Path,
-        default=INPUT_JSON,
-        help="Input one-pager JSON path.",
-    )
-    parser.add_argument(
-        "--out",
-        type=Path,
-        default=OUTPUT_JSON,
-        help="Output JSON path for logo metadata.",
-    )
-    parser.add_argument(
-        "--logo-dir",
-        type=Path,
-        default=LOGO_DIR,
-        help="Root folder for saved logo images.",
-    )
-    parser.add_argument(
-        "--company-website",
-        default=None,
-        help="Explicit company website URL.",
-    )
-    parser.add_argument(
-        "--domains",
-        type=Path,
-        default=DOMAINS_FILE,
-        help="JSON file containing manually verified website mappings.",
-    )
-    parser.add_argument(
-        "--max-per-row",
-        type=int,
-        default=4,
-        help="Maximum number of logos per partner/customer/competitor row.",
-    )
-    parser.add_argument(
-        "--refresh",
-        action="store_true",
-        help="Ignore cached downloads and try downloading again.",
+
+    print("\n")
+    print("=" * 65)
+    print("COMPANY LOGO EXTRACTOR")
+    print("=" * 65)
+
+    # Create only the required image folders.
+    create_logo_folders()
+
+    # Read the existing final one-pager JSON.
+    data = load_one_pager()
+
+    # Extract organisation names from the JSON.
+    organisations = extract_organisations(data)
+
+    total_successful = 0
+    total_failed = 0
+
+    # Process all categories.
+    for category in (
+        "company",
+        "gtm_partners",
+        "customers",
+        "competitors",
+    ):
+
+        items = organisations.get(
+            category,
+            []
+        )
+
+        if not items:
+
+            print(
+                f"\nNo organisations found for {category}."
+            )
+
+            continue
+
+        successful, failed = process_category(
+            category,
+            items
+        )
+
+        total_successful += successful
+        total_failed += failed
+
+    # Final terminal report.
+    print("\n")
+    print("=" * 65)
+    print("LOGO EXTRACTION COMPLETED")
+    print("=" * 65)
+
+    print(
+        f"Successfully downloaded: {total_successful}"
     )
 
-    args = parser.parse_args()
-
-    if args.max_per_row < 1:
-        parser.error("--max-per-row must be at least 1.")
-
-    print("\n========================================")
-    print("       ONE-PAGER LOGO EXTRACTOR")
-    print("========================================\n")
-
-    run_batch(
-        schema_path=args.schema,
-        out_path=args.out,
-        logo_dir=args.logo_dir,
-        company_website=args.company_website,
-        domains_file=args.domains,
-        max_per_row=args.max_per_row,
-        refresh=args.refresh,
+    print(
+        f"Failed or unavailable: {total_failed}"
     )
 
-    print("\nInput JSON :", args.schema.resolve())
-    print("Output JSON:", args.out.resolve())
-    print("Logo folder:", args.logo_dir.resolve())
+    print(
+        f"\nLogo folder: {LOGO_DIR}"
+    )
 
+    print(
+        f"Input JSON used: {INPUT_JSON}"
+    )
+
+    print(
+        "\nNo JSON files were created or modified."
+    )
+
+
+# ============================================================
+# 25. SCRIPT ENTRY POINT
+# ============================================================
 
 if __name__ == "__main__":
     main()
