@@ -1,4 +1,4 @@
- """Official-website-first logo extractor for the One-Pager Generator.
+"""Official-website-first logo extractor for the One-Pager Generator.
 
 Reads output/final_one_pager.json (read-only).
 Writes PNG logos to logo_assets/{company,gtm_partners,customers,competitors}
@@ -35,10 +35,20 @@ MAX_BYTES = 12 * 1024 * 1024
 TIMEOUT = 20
 MIN_WIDTH, MIN_HEIGHT = 32, 20
 MAX_CANDIDATES = 35
+MIN_LOGO_CONFIDENCE = 100
+MIN_WINNING_MARGIN = 8
 PAUSE_SECONDS = 1
-HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36"}
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 Chrome/124.0 Safari/537.36"
+    )
+}
+
 SESSION = requests.Session()
 SESSION.headers.update(HEADERS)
+
 for folder in [*FOLDERS.values(), ORIGINALS]:
     folder.mkdir(parents=True, exist_ok=True)
 
@@ -49,6 +59,7 @@ except Exception:
         from duckduckgo_search import DDGS
     except Exception:
         DDGS = None
+
 try:
     from playwright.sync_api import sync_playwright
 except Exception:
@@ -79,11 +90,14 @@ def key_name(value):
 def normalise_url(value):
     if not value:
         return None
+
     value = clean(value)
+
     if value.startswith("//"):
         value = "https:" + value
     elif not value.startswith(("https://", "http://")):
         value = "https://" + value
+
     return value if urlparse(value).netloc else None
 
 
@@ -93,23 +107,40 @@ def domain(url):
 
 def fetch(url):
     try:
-        with SESSION.get(url, timeout=TIMEOUT, allow_redirects=True, stream=True) as r:
+        with SESSION.get(
+            url,
+            timeout=TIMEOUT,
+            allow_redirects=True,
+            stream=True
+        ) as r:
             r.raise_for_status()
+
             data = bytearray()
+
             for chunk in r.iter_content(8192):
                 if chunk:
                     data.extend(chunk)
+
                     if len(data) > MAX_BYTES:
                         log(f"Skipped oversized response: {url}")
                         return None
-            return {"url": r.url, "headers": dict(r.headers), "content": bytes(data)}
+
+            return {
+                "url": r.url,
+                "headers": dict(r.headers),
+                "content": bytes(data)
+            }
+
     except requests.RequestException as exc:
         log(f"Request failed: {url} ({exc})")
         return None
 
 
 def tokens(text):
-    return {x for x in re.findall(r"[a-z0-9]+", (text or "").lower()) if len(x) >= 3}
+    return {
+        x for x in re.findall(r"[a-z0-9]+", (text or "").lower())
+        if len(x) >= 3
+    }
 
 
 def match_score(name, text):
@@ -119,17 +150,38 @@ def match_score(name, text):
 
 
 # ---------------------- Read source JSON ----------------------
-INVALID = {"", "none", "null", "n/a", "na", "unknown", "not available", "not specified", "etc", "others"}
-DESCRIPTION_STARTS = ("provides ", "offers ", "develops ", "delivers ", "platform for ", "solution for ", "helps businesses", "enables businesses", "is a platform", "is a company", "specializes in", "specialises in")
+
+INVALID = {
+    "", "none", "null", "n/a", "na", "unknown",
+    "not available", "not specified", "etc", "others"
+}
+
+DESCRIPTION_STARTS = (
+    "provides ",
+    "offers ",
+    "develops ",
+    "delivers ",
+    "platform for ",
+    "solution for ",
+    "helps businesses",
+    "enables businesses",
+    "is a platform",
+    "is a company",
+    "specializes in",
+    "specialises in"
+)
 
 
 def read_input():
     if not INPUT_JSON.exists():
         raise FileNotFoundError(f"Input JSON not found: {INPUT_JSON}")
+
     with INPUT_JSON.open("r", encoding="utf-8") as f:
         data = json.load(f)
+
     if not isinstance(data, dict):
         raise ValueError("final_one_pager.json must contain a JSON object")
+
     return data
 
 
@@ -137,182 +189,351 @@ def find_value(data, accepted_keys):
     if isinstance(data, dict):
         for k, v in data.items():
             nk = clean(k).lower().replace(" ", "_").replace("-", "_")
+
             if nk in accepted_keys and v is not None:
                 return v
+
         for v in data.values():
             found = find_value(v, accepted_keys)
+
             if found is not None:
                 return found
+
     elif isinstance(data, list):
         for item in data:
             found = find_value(item, accepted_keys)
+
             if found is not None:
                 return found
+
     return None
 
 
 def names_from(value):
     if value is None:
         return []
+
     if isinstance(value, dict):
-        for k in ("name", "company_name", "organisation", "organization", "partner", "customer", "competitor"):
+        for k in (
+            "name",
+            "company_name",
+            "organisation",
+            "organization",
+            "partner",
+            "customer",
+            "competitor"
+        ):
             if value.get(k):
                 return names_from(value[k])
+
         return []
+
     if isinstance(value, list):
         raw = []
+
         for item in value:
             raw.extend(names_from(item))
+
     elif isinstance(value, str):
         raw = re.split(r"[,;\n]+", value)
+
     else:
         return []
-    output, seen = [], set()
+
+    output = []
+    seen = set()
+
     for item in raw:
         name = clean(item)
         low = name.lower()
+
         if low in INVALID or len(name) > 75 or len(name.split()) > 10:
             continue
+
         if any(p in low for p in DESCRIPTION_STARTS):
             continue
+
         k = key_name(name)
+
         if k and k not in seen:
             output.append(name)
             seen.add(k)
+
     return output
 
 
 def extract_groups(data):
     company = data.get("company") if isinstance(data.get("company"), dict) else data
-    company_name = company.get("company_name") or company.get("name") or data.get("company_name")
+
+    company_name = (
+        company.get("company_name")
+        or company.get("name")
+        or data.get("company_name")
+    )
+
     groups = {
         "company": names_from(company_name)[:1],
-        "gtm_partners": names_from(find_value(data, {"gtm_partners", "gtm_partner", "go_to_market_partners"}))[:MAX_PER_CATEGORY],
-        "customers": names_from(find_value(data, {"key_customers", "customers", "customer_names"}))[:MAX_PER_CATEGORY],
-        "competitors": names_from(find_value(data, {"competitors", "main_competitors", "competitor_names"}))[:MAX_PER_CATEGORY],
+
+        "gtm_partners": names_from(
+            find_value(
+                data,
+                {"gtm_partners", "gtm_partner", "go_to_market_partners"}
+            )
+        )[:MAX_PER_CATEGORY],
+
+        "customers": names_from(
+            find_value(
+                data,
+                {"key_customers", "customers", "customer_names"}
+            )
+        )[:MAX_PER_CATEGORY],
+
+        "competitors": names_from(
+            find_value(
+                data,
+                {"competitors", "main_competitors", "competitor_names"}
+            )
+        )[:MAX_PER_CATEGORY],
     }
+
     section("ORGANISATIONS FOUND IN INPUT JSON")
+
     for category, values in groups.items():
         log(f"{category}: {values}")
+
     return groups
 
 
 def supplied_website(data, organisation, category):
     if category == "company":
-        company = data.get("company") if isinstance(data.get("company"), dict) else data
-        for k in ("website", "company_website", "official_website", "website_url"):
+        company = (
+            data.get("company")
+            if isinstance(data.get("company"), dict)
+            else data
+        )
+
+        for k in (
+            "website",
+            "company_website",
+            "official_website",
+            "website_url"
+        ):
             if company.get(k):
                 return normalise_url(company[k])
+
         return None
+
     target = key_name(organisation)
+
     def walk(obj):
         if isinstance(obj, dict):
             nm = obj.get("name") or obj.get("company_name")
+
             if nm and key_name(nm) == target:
-                for k in ("website", "company_website", "official_website", "website_url"):
+                for k in (
+                    "website",
+                    "company_website",
+                    "official_website",
+                    "website_url"
+                ):
                     if obj.get(k):
                         return normalise_url(obj[k])
+
             for v in obj.values():
                 found = walk(v)
+
                 if found:
                     return found
+
         elif isinstance(obj, list):
             for v in obj:
                 found = walk(v)
+
                 if found:
                     return found
+
         return None
+
     return walk(data)
 
 
 # ---------------- Website discovery and identity check ----------------
+
 def search_candidates(name):
     if DDGS is None:
         log("DDGS missing: install the ddgs package to discover websites.")
         return []
+
     found = []
+
     try:
         with DDGS() as ddgs:
-            for query in (f'"{name}" official website', f'"{name}" company official site'):
+            queries = (
+                f'"{name}" official website',
+                f'"{name}" company official site'
+            )
+
+            for query in queries:
                 try:
                     results = ddgs.text(query, max_results=10)
+
                 except Exception as exc:
                     log(f"Search failed: {exc}")
                     continue
+
                 for result in results or []:
-                    url = normalise_url(result.get("href") or result.get("url"))
+                    url = normalise_url(
+                        result.get("href") or result.get("url")
+                    )
+
                     if url:
-                        found.append({"url": url, "title": result.get("title", ""), "body": result.get("body", "")})
+                        found.append({
+                            "url": url,
+                            "title": result.get("title", ""),
+                            "body": result.get("body", "")
+                        })
+
     except Exception as exc:
         log(f"Website search failed: {exc}")
+
     unique = {}
+
     for item in found:
         unique.setdefault(domain(item["url"]), item)
+
     return list(unique.values())
 
 
 def verify_homepage(name, url):
     response = fetch(url)
+
     if not response:
         return None
+
     ctype = response["headers"].get("Content-Type", "").lower()
+
     if ctype and "html" not in ctype:
         return None
+
     soup = BeautifulSoup(response["content"], "html.parser")
+
     title = soup.title.get_text(" ", strip=True) if soup.title else ""
-    desc_tag = soup.find("meta", attrs={"name": re.compile("^description$", re.I)})
+
+    desc_tag = soup.find(
+        "meta",
+        attrs={"name": re.compile("^description$", re.I)}
+    )
+
     desc = desc_tag.get("content", "") if desc_tag else ""
-    og = soup.find("meta", attrs={"property": "og:site_name"})
+
+    og = soup.find(
+        "meta",
+        attrs={"property": "og:site_name"}
+    )
+
     site_name = og.get("content", "") if og else ""
-    headings = " ".join(x.get_text(" ", strip=True) for x in soup.find_all(["h1", "h2"])[:8])
+
+    headings = " ".join(
+        x.get_text(" ", strip=True)
+        for x in soup.find_all(["h1", "h2"])[:8]
+    )
+
     host = domain(response["url"])
-    score = match_score(name, " ".join([title, desc, site_name, headings, host]))
-    # A weak single token is not enough for multiword names.
+
+    score = match_score(
+        name,
+        " ".join([title, desc, site_name, headings, host])
+    )
+
     wanted = tokens(name)
+
     if len(wanted) >= 2 and score < 2:
         return None
+
     if len(wanted) == 1 and score < 1:
         return None
+
     return response["url"], soup
 
 
 def discover_website(name, supplied=None):
     log(f"\nFinding official website for: {name}")
+
     options = []
+
     if supplied:
-        options.append({"url": supplied, "title": "URL supplied in input", "body": ""})
+        options.append({
+            "url": supplied,
+            "title": "URL supplied in input",
+            "body": ""
+        })
+
     options.extend(search_candidates(name))
-    options.sort(key=lambda x: match_score(name, " ".join([x.get("title", ""), x.get("body", ""), x["url"]])), reverse=True)
+
+    options.sort(
+        key=lambda x: match_score(
+            name,
+            " ".join([
+                x.get("title", ""),
+                x.get("body", ""),
+                x["url"]
+            ])
+        ),
+        reverse=True
+    )
+
     visited = set()
+
     for item in options[:15]:
         host = domain(item["url"])
+
         if not host or host in visited:
             continue
+
         visited.add(host)
+
         verified = verify_homepage(name, item["url"])
+
         if verified:
             log(f"Website accepted: {verified[0]}")
             return verified[0]
+
         log(f"Website rejected/not verified: {item['url']}")
+
     log(f"No sufficiently verified official website found for {name}.")
     return None
 
 
 # ---------------------- Website logo assets ----------------------
+
 def add_candidate(items, url, source, priority):
     if not url:
         return
+
     url = str(url).strip()
+
     if url.startswith("//"):
         url = "https:" + url
-    elif not url.startswith(("http://", "https://", "data:image/svg+xml")):
+
+    elif not url.startswith((
+        "http://",
+        "https://",
+        "data:image/svg+xml"
+    )):
         return
+
     for old in items:
         if old["url"] == url:
             if priority > old["priority"]:
                 old.update(source=source, priority=priority)
+
             return
-    items.append({"url": url, "source": source, "priority": priority})
+
+    items.append({
+        "url": url,
+        "source": source,
+        "priority": priority
+    })
 
 
 def walk_jsonld(value, base, items):
@@ -320,31 +541,66 @@ def walk_jsonld(value, base, items):
         for k, v in value.items():
             if str(k).lower() == "logo":
                 vals = []
-                if isinstance(v, str): vals.append(v)
-                elif isinstance(v, dict): vals.extend(v[x] for x in ("url", "contentUrl") if v.get(x))
+
+                if isinstance(v, str):
+                    vals.append(v)
+
+                elif isinstance(v, dict):
+                    vals.extend(
+                        v[x]
+                        for x in ("url", "contentUrl")
+                        if v.get(x)
+                    )
+
                 elif isinstance(v, list):
                     for x in v:
-                        if isinstance(x, str): vals.append(x)
-                        elif isinstance(x, dict): vals.extend(x[y] for y in ("url", "contentUrl") if x.get(y))
+                        if isinstance(x, str):
+                            vals.append(x)
+
+                        elif isinstance(x, dict):
+                            vals.extend(
+                                x[y]
+                                for y in ("url", "contentUrl")
+                                if x.get(y)
+                            )
+
                 for value_url in vals:
-                    add_candidate(items, urljoin(base, value_url), "jsonld-logo", 125)
+                    add_candidate(
+                        items,
+                        urljoin(base, value_url),
+                        "jsonld-logo",
+                        125
+                    )
+
             walk_jsonld(v, base, items)
+
     elif isinstance(value, list):
-        for x in value: walk_jsonld(x, base, items)
+        for x in value:
+            walk_jsonld(x, base, items)
 
 
 def collect_candidates(name, website):
     response = fetch(website)
+
     if not response:
         return []
+
     soup = BeautifulSoup(response["content"], "html.parser")
     base = response["url"]
     items = []
-    for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
+
+    for script in soup.find_all(
+        "script",
+        attrs={"type": "application/ld+json"}
+    ):
         try:
             raw = script.string or script.get_text()
-            if raw: walk_jsonld(json.loads(raw), base, items)
-        except Exception: pass
+
+            if raw:
+                walk_jsonld(json.loads(raw), base, items)
+
+        except Exception:
+            pass
 
     for selector, priority, source in [
         ('meta[property="og:logo"]', 110, "meta-og-logo"),
@@ -352,118 +608,405 @@ def collect_candidates(name, website):
         ('meta[property="og:image"]', 30, "meta-og-image"),
     ]:
         tag = soup.select_one(selector)
-        if tag and tag.get("content"):
-            add_candidate(items, urljoin(base, tag["content"]), source, priority)
 
-    selectors = ["header", "nav", '[role="banner"]', ".site-header", ".navbar", ".site-branding", ".header", ".brand", ".logo"]
+        if tag and tag.get("content"):
+            add_candidate(
+                items,
+                urljoin(base, tag["content"]),
+                source,
+                priority
+            )
+
+    selectors = [
+        "header",
+        "nav",
+        '[role="banner"]',
+        ".site-header",
+        ".navbar",
+        ".site-branding",
+        ".header",
+        ".brand",
+        ".logo"
+    ]
+
     containers = []
+
     for selector in selectors:
-        try: containers.extend(soup.select(selector))
-        except Exception: pass
+        try:
+            containers.extend(soup.select(selector))
+        except Exception:
+            pass
+
     seen = set()
+
     for box in containers:
-        if id(box) in seen: continue
+        if id(box) in seen:
+            continue
+
         seen.add(id(box))
+
         for img in box.find_all("img"):
-            desc = " ".join([str(img.get("alt", "")), " ".join(img.get("class", [])), str(img.get("id", "")), str(img.get("src", ""))]).lower()
-            if not re.search(r"logo|brand|wordmark|site.?name", desc): continue
-            for attr in ("src", "data-src", "data-lazy-src", "data-original"):
-                if img.get(attr): add_candidate(items, urljoin(base, img[attr]), "header-logo-image", 118)
+            desc = " ".join([
+                str(img.get("alt", "")),
+                " ".join(img.get("class", [])),
+                str(img.get("id", "")),
+                str(img.get("src", ""))
+            ]).lower()
+
+            if not re.search(r"logo|brand|wordmark|site.?name", desc):
+                continue
+
+            for attr in (
+                "src",
+                "data-src",
+                "data-lazy-src",
+                "data-original"
+            ):
+                if img.get(attr):
+                    add_candidate(
+                        items,
+                        urljoin(base, img[attr]),
+                        "header-logo-image",
+                        118
+                    )
+
             if img.get("srcset"):
                 src = img["srcset"].split(",")[-1].strip().split()[0]
-                add_candidate(items, urljoin(base, src), "header-logo-srcset", 115)
-        for svg in box.find_all("svg"):
-            svg_text = str(svg)
-            if "xmlns=" not in svg_text:
-                svg_text = svg_text.replace("<svg", '<svg xmlns="http://www.w3.org/2000/svg"', 1)
-            encoded = base64.b64encode(svg_text.encode()).decode()
-            add_candidate(items, "data:image/svg+xml;base64," + encoded, "inline-header-svg", 135)
-        for element in box.find_all(True):
-            desc = " ".join([str(element.get("class", "")), str(element.get("id", "")), element.name or ""]).lower()
-            if re.search(r"logo|brand", desc):
-                for value in re.findall(r"url\(['\"]?(.*?)['\"]?\)", element.get("style", ""), re.I):
-                    add_candidate(items, urljoin(base, value), "inline-css-logo", 100)
 
-    # Read linked stylesheets, but only CSS selectors explicitly associated with branding.
+                add_candidate(
+                    items,
+                    urljoin(base, src),
+                    "header-logo-srcset",
+                    115
+                )
+
+        for svg in box.find_all("svg"):
+            # Avoid treating search, menu, social, and utility icons as logos.
+            svg_context = " ".join([
+                str(svg.get("class", "")),
+                str(svg.get("id", "")),
+                str(svg.get("aria-label", "")),
+                str(svg.get("role", "")),
+                str(svg.parent.get("class", "") if svg.parent else ""),
+                str(svg.parent.get("id", "") if svg.parent else "")
+            ]).lower()
+
+            if not re.search(
+                r"logo|brand|wordmark|site.?name",
+                svg_context
+            ):
+                continue
+
+            if re.search(
+                r"search|menu|social|facebook|twitter|instagram|linkedin|close|chevron|arrow|icon",
+                svg_context
+            ):
+                continue
+
+            svg_text = str(svg)
+
+            if "xmlns=" not in svg_text:
+                svg_text = svg_text.replace(
+                    "<svg",
+                    '<svg xmlns="http://www.w3.org/2000/svg"',
+                    1
+                )
+
+            encoded = base64.b64encode(svg_text.encode()).decode()
+
+            add_candidate(
+                items,
+                "data:image/svg+xml;base64," + encoded,
+                "inline-header-svg",
+                132
+            )
+
+        for element in box.find_all(True):
+            desc = " ".join([
+                str(element.get("class", "")),
+                str(element.get("id", "")),
+                element.name or ""
+            ]).lower()
+
+            if re.search(r"logo|brand", desc):
+                for value in re.findall(
+                    r"url\(['\"]?(.*?)['\"]?\)",
+                    element.get("style", ""),
+                    re.I
+                ):
+                    add_candidate(
+                        items,
+                        urljoin(base, value),
+                        "inline-css-logo",
+                        100
+                    )
+
+    # Read linked stylesheets, but only CSS selectors explicitly
+    # associated with branding.
     for link in soup.find_all("link", rel=True):
         rel = link.get("rel", [])
-        if isinstance(rel, str): rel = [rel]
-        if "stylesheet" not in [x.lower() for x in rel] or not link.get("href"): continue
+
+        if isinstance(rel, str):
+            rel = [rel]
+
+        if "stylesheet" not in [x.lower() for x in rel]:
+            continue
+
+        if not link.get("href"):
+            continue
+
         css_url = urljoin(base, link["href"])
         css = fetch(css_url)
-        if not css: continue
-        css_text = css["content"].decode("utf-8", errors="ignore")
-        for selector, rules in re.findall(r"([^{}]+)\{([^{}]+)\}", css_text):
-            if not re.search(r"logo|brand|site.?header|navbar", selector, re.I): continue
-            for value in re.findall(r"url\(['\"]?(.*?)['\"]?\)", rules, re.I):
+
+        if not css:
+            continue
+
+        css_text = css["content"].decode(
+            "utf-8",
+            errors="ignore"
+        )
+
+        for selector, rules in re.findall(
+            r"([^{}]+)\{([^{}]+)\}",
+            css_text
+        ):
+            if not re.search(
+                r"logo|brand|site.?header|navbar",
+                selector,
+                re.I
+            ):
+                continue
+
+            for value in re.findall(
+                r"url\(['\"]?(.*?)['\"]?\)",
+                rules,
+                re.I
+            ):
                 if not value.startswith("data:"):
-                    add_candidate(items, urljoin(css_url, value), "stylesheet-logo-background", 90)
+                    add_candidate(
+                        items,
+                        urljoin(css_url, value),
+                        "stylesheet-logo-background",
+                        90
+                    )
 
     # Favicon is deliberately last priority.
     for link in soup.find_all("link", rel=True):
         rel = link.get("rel", [])
-        if isinstance(rel, str): rel = [rel]
+
+        if isinstance(rel, str):
+            rel = [rel]
+
         if "icon" in " ".join(rel).lower() and link.get("href"):
-            add_candidate(items, urljoin(base, link["href"]), "favicon-fallback", 1)
+            add_candidate(
+                items,
+                urljoin(base, link["href"]),
+                "favicon-fallback",
+                1
+            )
 
     log(f"Official website candidates for {name}: {len(items)}")
+
     return items
-
-
 def browser_candidates(name, website):
     items = []
+
     if sync_playwright is None:
         log("Playwright unavailable; skipping JavaScript-rendered assets.")
         return items
+
     browser = None
+
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
-            page = browser.new_page(viewport={"width": 1440, "height": 1000}, device_scale_factor=2)
-            page.goto(website, wait_until="domcontentloaded", timeout=45000)
+
+            page = browser.new_page(
+                viewport={"width": 1440, "height": 1000},
+                device_scale_factor=2
+            )
+
+            page.goto(
+                website,
+                wait_until="domcontentloaded",
+                timeout=45000
+            )
+
             page.wait_for_timeout(2500)
-            imgs = page.locator("header img, nav img, [role='banner'] img, .site-header img, .navbar img, .site-branding img").evaluate_all("""els => els.map(x => ({src:x.currentSrc||x.src,alt:x.alt||'',cls:String(x.className||''),w:x.naturalWidth,h:x.naturalHeight}))""")
+
+            imgs = page.locator(
+                "header img, nav img, [role='banner'] img, "
+                ".site-header img, .navbar img, .site-branding img"
+            ).evaluate_all("""
+                els => els.map(x => ({
+                    src: x.currentSrc || x.src,
+                    alt: x.alt || '',
+                    cls: String(x.className || ''),
+                    w: x.naturalWidth,
+                    h: x.naturalHeight
+                }))
+            """)
+
             for x in imgs:
-                desc = " ".join([x.get("alt", ""), x.get("cls", ""), x.get("src", "")]).lower()
-                if x.get("src") and x.get("w", 0) >= MIN_WIDTH and x.get("h", 0) >= MIN_HEIGHT and re.search(r"logo|brand|wordmark", desc):
-                    add_candidate(items, x["src"], "browser-header-logo", 130)
-            svgs = page.locator("header svg, nav svg, [role='banner'] svg, .site-header svg, .site-branding svg").evaluate_all("""els => els.map(s => {const c=s.cloneNode(true);c.setAttribute('xmlns','http://www.w3.org/2000/svg');return new XMLSerializer().serializeToString(c)})""")
-            for svg in svgs:
-                encoded = base64.b64encode(svg.encode()).decode()
-                add_candidate(items, "data:image/svg+xml;base64," + encoded, "browser-inline-svg", 140)
+                desc = " ".join([
+                    x.get("alt", ""),
+                    x.get("cls", ""),
+                    x.get("src", "")
+                ]).lower()
+
+                if (
+                    x.get("src")
+                    and x.get("w", 0) >= MIN_WIDTH
+                    and x.get("h", 0) >= MIN_HEIGHT
+                    and re.search(r"logo|brand|wordmark", desc)
+                ):
+                    add_candidate(
+                        items,
+                        x["src"],
+                        "browser-header-logo",
+                        130
+                    )
+
+            svgs = page.locator(
+                "header svg, nav svg, [role='banner'] svg, "
+                ".site-header svg, .site-branding svg"
+            ).evaluate_all("""
+                els => els.map(s => ({
+                    html: (() => {
+                        const c = s.cloneNode(true);
+                        c.setAttribute(
+                            'xmlns',
+                            'http://www.w3.org/2000/svg'
+                        );
+                        return new XMLSerializer().serializeToString(c);
+                    })(),
+                    cls: String(s.getAttribute('class') || ''),
+                    id: String(s.id || ''),
+                    label: String(s.getAttribute('aria-label') || ''),
+                    parent: String(
+                        (s.parentElement &&
+                        (s.parentElement.className ||
+                         s.parentElement.id)) || ''
+                    )
+                }))
+            """)
+
+            for item in svgs:
+                desc = " ".join([
+                    item.get("cls", ""),
+                    item.get("id", ""),
+                    item.get("label", ""),
+                    item.get("parent", "")
+                ]).lower()
+
+                if not re.search(
+                    r"logo|brand|wordmark|site.?name",
+                    desc
+                ):
+                    continue
+
+                if re.search(
+                    r"search|menu|social|facebook|twitter|instagram|linkedin|close|chevron|arrow|icon",
+                    desc
+                ):
+                    continue
+
+                encoded = base64.b64encode(
+                    item["html"].encode()
+                ).decode()
+
+                add_candidate(
+                    items,
+                    "data:image/svg+xml;base64," + encoded,
+                    "browser-inline-svg",
+                    132
+                )
+
     except Exception as exc:
         log(f"Browser extraction issue for {name}: {exc}")
+
     finally:
         if browser:
-            try: browser.close()
-            except Exception: pass
+            try:
+                browser.close()
+            except Exception:
+                pass
+
     return items
 
 
 # ----------------------- Download and image validation -----------------------
+
 def score_candidate(item):
     score = int(item.get("priority", 0))
+
     url = item.get("url", "").lower()
-    if "logo" in url or "wordmark" in url: score += 10
-    if any(x in url for x in ("avatar", "profile", "banner", "cover", "hero")): score -= 40
-    if "favicon" in item.get("source", ""): score -= 40
+    source = item.get("source", "").lower()
+
+    if any(x in url for x in ("logo", "wordmark", "brand")):
+        score += 12
+
+    if any(x in url for x in (
+        "avatar",
+        "profile",
+        "banner",
+        "cover",
+        "hero",
+        "thumbnail",
+        "social",
+        "share",
+        "campaign",
+        "product"
+    )):
+        score -= 65
+
+    if any(x in source for x in ("og-image", "twitter-image")):
+        score -= 55
+
+    if "favicon" in source or "favicon" in url:
+        score -= 65
+
     return score
 
 
 def download(item):
     url = item["url"]
+
     try:
         if url.startswith("data:image/svg+xml;base64,"):
-            return base64.b64decode(url.split(",", 1)[1]), "image/svg+xml"
+            return (
+                base64.b64decode(url.split(",", 1)[1]),
+                "image/svg+xml"
+            )
+
         if url.startswith("data:image/svg+xml,"):
-            return unquote(url.split(",", 1)[1]).encode(), "image/svg+xml"
+            return (
+                unquote(url.split(",", 1)[1]).encode(),
+                "image/svg+xml"
+            )
+
         result = fetch(url)
-        if not result: return None, None
-        ctype = result["headers"].get("Content-Type", "").lower()
-        data = result["content"]
-        if "text/html" in ctype or data.lstrip().lower().startswith((b"<html", b"<!doctype html")):
+
+        if not result:
             return None, None
+
+        ctype = result["headers"].get(
+            "Content-Type",
+            ""
+        ).lower()
+
+        data = result["content"]
+
+        if "text/html" in ctype:
+            return None, None
+
+        if data.lstrip().lower().startswith(
+            (b"<html", b"<!doctype html")
+        ):
+            return None, None
+
         return data, ctype
+
     except Exception as exc:
         log(f"Asset download failed: {exc}")
         return None, None
@@ -471,147 +1014,329 @@ def download(item):
 
 def is_svg(data, ctype):
     head = data[:2000].lstrip().lower()
-    return "svg" in (ctype or "") or b"<svg" in head or (b"<?xml" in head and b"<svg" in head)
+
+    return (
+        "svg" in (ctype or "")
+        or b"<svg" in head
+        or (b"<?xml" in head and b"<svg" in head)
+    )
 
 
 def svg_png(data):
-    if sync_playwright is None: return None
+    if sync_playwright is None:
+        return None
+
     browser = None
+
     try:
         svg = data.decode("utf-8", errors="replace")
+
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
-            page = browser.new_page(viewport={"width": 1600, "height": 1000}, device_scale_factor=2)
-            page.set_content("<html><body style='margin:0;background:transparent'>" + svg + "</body></html>")
+
+            page = browser.new_page(
+                viewport={"width": 1600, "height": 1000},
+                device_scale_factor=2
+            )
+
+            page.set_content(
+                "<html><body style='margin:0;background:transparent'>"
+                + svg +
+                "</body></html>"
+            )
+
             loc = page.locator("svg").first
-            if not loc.count(): return None
-            return loc.screenshot(type="png", omit_background=True)
+
+            if not loc.count():
+                return None
+
+            return loc.screenshot(
+                type="png",
+                omit_background=True
+            )
+
     except Exception as exc:
         log(f"SVG rasterisation failed: {exc}")
         return None
+
     finally:
         if browser:
-            try: browser.close()
-            except Exception: pass
+            try:
+                browser.close()
+            except Exception:
+                pass
 
 
 def decode(data, ctype):
     try:
         if is_svg(data, ctype):
             data = svg_png(data)
-            if not data: return None
+
+            if not data:
+                return None
+
         image = Image.open(BytesIO(data))
         image.load()
+
         return image.convert("RGBA")
-        except (UnidentifiedImageError, OSError, ValueError) as exc:
+
+    except (
+        UnidentifiedImageError,
+        OSError,
+        ValueError
+    ) as exc:
         log(f"Invalid image: {exc}")
         return None
 
 
 def validate(image):
-    if image is None: return False, "cannot decode"
+    if image is None:
+        return False, "cannot decode"
+
     w, h = image.size
-    if w < MIN_WIDTH or h < MIN_HEIGHT: return False, "too small"
-    if w > 12000 or h > 12000: return False, "dimensions too large"
+
+    if w < MIN_WIDTH or h < MIN_HEIGHT:
+        return False, "too small"
+
+    if w > 12000 or h > 12000:
+        return False, "dimensions too large"
+
     ratio = w / max(h, 1)
-    if ratio < 0.12 or ratio > 10: return False, "unlikely logo aspect ratio"
-    if image.getchannel("A").getbbox() is None: return False, "transparent"
+
+    if ratio < 0.12 or ratio > 10:
+        return False, "unlikely logo aspect ratio"
+
+    if image.getchannel("A").getbbox() is None:
+        return False, "transparent"
+
     return True, "valid"
 
 
 def image_score(image):
+    # Dimensions are a small tie-breaker, not proof that an image is a logo.
     w, h = image.size
-    score = min((w * h) / 12000, 35)
-    if 0.45 <= w / max(h, 1) <= 6: score += 10
-    if w >= 180 and h >= 45: score += 10
+
+    score = min((w * h) / 50000, 8)
+
+    ratio = w / max(h, 1)
+
+    if 0.45 <= ratio <= 6:
+        score += 5
+
+    if w >= 180 and h >= 45:
+        score += 3
+
+    if ratio > 8 or ratio < 0.2:
+        score -= 15
+
     return score
 
 
 def extension(data, ctype, url):
-    if is_svg(data, ctype): return ".svg"
+    if is_svg(data, ctype):
+        return ".svg"
+
     suffix = Path(urlparse(url).path).suffix.lower()
-    if suffix in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"}: return suffix
+
+    if suffix in {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".gif",
+        ".svg"
+    }:
+        return suffix
+
     try:
-        return {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp", "GIF": ".gif"}.get(Image.open(BytesIO(data)).format, ".img")
+        image_format = Image.open(BytesIO(data)).format
+
+        return {
+            "PNG": ".png",
+            "JPEG": ".jpg",
+            "WEBP": ".webp",
+            "GIF": ".gif"
+        }.get(image_format, ".img")
+
     except Exception:
         return ".img"
 
 
 def save_best(name, category, candidates):
-    ranked = sorted(candidates, key=score_candidate, reverse=True)[:MAX_CANDIDATES]
-    best = None
+    ranked = sorted(
+        candidates,
+        key=score_candidate,
+        reverse=True
+    )[:MAX_CANDIDATES]
+
+    valid_candidates = []
+
     for idx, item in enumerate(ranked, 1):
-        log(f"Checking candidate {idx}/{len(ranked)}: {item['source']} (score {score_candidate(item)})")
+        candidate_score = score_candidate(item)
+
+        log(
+            f"Checking candidate {idx}/{len(ranked)}: "
+            f"{item['source']} (score {candidate_score})"
+        )
+
         data, ctype = download(item)
-        if not data: continue
+
+        if not data:
+            continue
+
         image = decode(data, ctype)
+
         valid, reason = validate(image)
+
         if not valid:
             log(f"Rejected candidate: {reason}")
             continue
-        total = score_candidate(item) + image_score(image)
-        if best is None or total > best["score"]:
-            best = {"score": total, "item": item, "data": data, "ctype": ctype, "image": image}
-    if best is None:
+
+        total = candidate_score + image_score(image)
+
+        valid_candidates.append({
+            "score": total,
+            "item": item,
+            "data": data,
+            "ctype": ctype,
+            "image": image
+        })
+
+    if not valid_candidates:
         log(f"No valid official-site logo found for {name}.")
         return None
 
+    valid_candidates.sort(
+        key=lambda x: x["score"],
+        reverse=True
+    )
+
+    best = valid_candidates[0]
+
+    # Skip if the best candidate does not have enough evidence.
+    if best["score"] < MIN_LOGO_CONFIDENCE:
+        log(
+            f"Skipped {name}: confidence too low "
+            f"({best['score']:.1f})."
+        )
+        return None
+
+    # Skip when two different candidates have almost the same score.
+    if len(valid_candidates) > 1:
+        second = valid_candidates[1]
+
+        if (
+            best["score"] - second["score"] < MIN_WINNING_MARGIN
+            and best["item"]["url"] != second["item"]["url"]
+        ):
+            log(
+                f"Skipped {name}: ambiguous candidates "
+                f"({best['score']:.1f} vs {second['score']:.1f})."
+            )
+            return None
+
     image = best["image"].convert("RGBA")
+
     bbox = image.getchannel("A").getbbox()
-    if bbox: image = image.crop(bbox)
+
+    if bbox:
+        image = image.crop(bbox)
+
     filename = slug(name)
+
     png_path = FOLDERS[category] / f"{filename}.png"
-    image.save(png_path, format="PNG", optimize=True)
-    ext = extension(best["data"], best["ctype"], best["item"]["url"])
+
+    image.save(
+        png_path,
+        format="PNG",
+        optimize=True
+    )
+
+    ext = extension(
+        best["data"],
+        best["ctype"],
+        best["item"]["url"]
+    )
+
     original_path = ORIGINALS / f"{category}_{filename}{ext}"
+
     original_path.write_bytes(best["data"])
+
     log(f"Saved PNG: {png_path}")
     log(f"Preserved original: {original_path}")
-    log(f"Source: {best['item']['source']} | {best['item']['url']}")
+
+    log(
+        f"Source: {best['item']['source']} | "
+        f"{best['item']['url']}"
+    )
+
+    log(f"Confidence score: {best['score']:.1f}")
+
     return png_path
 
 
 def process(data, name, category):
     section(f"PROCESSING {category.upper()}: {name}")
-    site = discover_website(name, supplied_website(data, name, category))
+
+    site = discover_website(
+        name,
+        supplied_website(data, name, category)
+    )
+
     if not site:
         log("Skipped: official website could not be verified.")
         return None
+
     candidates = collect_candidates(name, site)
-    candidates.extend(browser_candidates(name, site))
-    # Intentionally no external image search: avoid unrelated/counterfeit logos.
+
+    candidates.extend(
+        browser_candidates(name, site)
+    )
+
+    # No external image search: avoid unrelated or counterfeit logos.
     if not candidates:
         log("No logo candidates were exposed by the official website.")
         return None
+
     return save_best(name, category, candidates)
 
 
 def main():
     section("ONE-PAGER OFFICIAL WEBSITE LOGO EXTRACTOR")
+
     log(f"Project: {ROOT}")
     log(f"Input:   {INPUT_JSON}")
+
     data = read_input()
+
     groups = extract_groups(data)
-    attempted = success = 0
+
+    attempted = 0
+    success = 0
+
     for category, organisations in groups.items():
         for organisation in organisations:
             attempted += 1
+
             try:
                 if process(data, organisation, category):
                     success += 1
+
             except Exception as exc:
                 log(f"Unexpected error for {organisation}: {exc}")
+
             time.sleep(PAUSE_SECONDS)
+
     section("EXTRACTION SUMMARY")
+
     log(f"Attempted: {attempted}")
     log(f"Successful: {success}")
     log(f"Not found: {attempted - success}")
     log(f"Logo folders: {LOGO_ROOT}")
+
     log("The original final_one_pager.json was not modified.")
     log("No additional JSON file was created.")
 
 
 if __name__ == "__main__":
     main()
-
- 
