@@ -1,17 +1,34 @@
-"""Official-website-first logo extractor for the One-Pager Generator.
 
-Reads output/final_one_pager.json (read-only).
-Writes PNG logos to logo_assets/{company,gtm_partners,customers,competitors}
-and preserves the downloaded source asset in logo_assets/.originals.
-No extra JSON files are created. No Wikidata requests or external image-search
-assets are used: if an official website cannot be verified, the logo is skipped.
 """
+Official Website Logo Extractor
+--------------------------------
+Reads:
+    output/final_one_pager.json
+
+Saves:
+    logo_assets/company/
+    logo_assets/gtm_partners/
+    logo_assets/customers/
+    logo_assets/competitors/
+    logo_assets/.originals/
+
+Main company:
+    Uses the website URL supplied in final_one_pager.json.
+
+Customers, GTM partners, competitors:
+    Searches for their official websites using DuckDuckGo.
+
+The input JSON is never modified.
+"""
+
 from __future__ import annotations
 
 import base64
 import json
 import re
 import time
+
+from difflib import SequenceMatcher
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import urljoin, urlparse, unquote
@@ -20,23 +37,38 @@ import requests
 from bs4 import BeautifulSoup
 from PIL import Image, UnidentifiedImageError
 
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
 ROOT = Path(__file__).resolve().parent.parent
+
 INPUT_JSON = ROOT / "output" / "final_one_pager.json"
+
 LOGO_ROOT = ROOT / "logo_assets"
+
 FOLDERS = {
     "company": LOGO_ROOT / "company",
     "gtm_partners": LOGO_ROOT / "gtm_partners",
     "customers": LOGO_ROOT / "customers",
     "competitors": LOGO_ROOT / "competitors",
 }
+
 ORIGINALS = LOGO_ROOT / ".originals"
+
 MAX_PER_CATEGORY = 4
 MAX_BYTES = 12 * 1024 * 1024
 TIMEOUT = 20
-MIN_WIDTH, MIN_HEIGHT = 32, 20
+
+MIN_WIDTH = 32
+MIN_HEIGHT = 20
+
 MAX_CANDIDATES = 35
+
 MIN_LOGO_CONFIDENCE = 100
 MIN_WINNING_MARGIN = 8
+
 PAUSE_SECONDS = 1
 
 HEADERS = {
@@ -49,42 +81,76 @@ HEADERS = {
 SESSION = requests.Session()
 SESSION.headers.update(HEADERS)
 
+
 for folder in [*FOLDERS.values(), ORIGINALS]:
     folder.mkdir(parents=True, exist_ok=True)
 
+
+# ============================================================
+# OPTIONAL LIBRARIES
+# ============================================================
+
 try:
     from ddgs import DDGS
-except Exception:
+except ImportError:
     try:
         from duckduckgo_search import DDGS
-    except Exception:
+    except ImportError:
         DDGS = None
+
 
 try:
     from playwright.sync_api import sync_playwright
-except Exception:
+except ImportError:
     sync_playwright = None
 
+
+# ============================================================
+# GENERAL UTILITIES
+# ============================================================
 
 def log(message):
     print(message, flush=True)
 
 
 def section(title):
-    print("\n" + "=" * 68 + f"\n{title}\n" + "=" * 68, flush=True)
+    print(
+        "\n" + "=" * 68
+        + f"\n{title}\n"
+        + "=" * 68,
+        flush=True
+    )
 
 
 def clean(value):
-    return re.sub(r"\s+", " ", str(value or "")).strip(" \t\r\n,;|")
+    return re.sub(
+        r"\s+",
+        " ",
+        str(value or "")
+    ).strip(" \t\r\n,;|")
 
 
 def slug(value):
-    value = re.sub(r"[^\w.-]+", "_", clean(value).lower(), flags=re.UNICODE)
-    return re.sub(r"_+", "_", value).strip("._") or "logo"
+    value = re.sub(
+        r"[^\w.-]+",
+        "_",
+        clean(value).lower(),
+        flags=re.UNICODE
+    )
+
+    return re.sub(
+        r"_+",
+        "_",
+        value
+    ).strip("._") or "logo"
 
 
 def key_name(value):
-    return re.sub(r"[^a-z0-9]", "", clean(value).lower())
+    return re.sub(
+        r"[^a-z0-9]",
+        "",
+        clean(value).lower()
+    )
 
 
 def normalise_url(value):
@@ -95,14 +161,26 @@ def normalise_url(value):
 
     if value.startswith("//"):
         value = "https:" + value
+
     elif not value.startswith(("https://", "http://")):
         value = "https://" + value
 
-    return value if urlparse(value).netloc else None
+    parsed = urlparse(value)
+
+    if not parsed.netloc:
+        return None
+
+    return value
 
 
 def domain(url):
-    return urlparse(url).netloc.lower().removeprefix("www.").split(":")[0]
+    return (
+        urlparse(url)
+        .netloc
+        .lower()
+        .removeprefix("www.")
+        .split(":")[0]
+    )
 
 
 def fetch(url):
@@ -112,12 +190,14 @@ def fetch(url):
             timeout=TIMEOUT,
             allow_redirects=True,
             stream=True
-        ) as r:
-            r.raise_for_status()
+        ) as response:
+
+            response.raise_for_status()
 
             data = bytearray()
 
-            for chunk in r.iter_content(8192):
+            for chunk in response.iter_content(8192):
+
                 if chunk:
                     data.extend(chunk)
 
@@ -126,34 +206,51 @@ def fetch(url):
                         return None
 
             return {
-                "url": r.url,
-                "headers": dict(r.headers),
+                "url": response.url,
+                "headers": dict(response.headers),
                 "content": bytes(data)
             }
 
     except requests.RequestException as exc:
+
         log(f"Request failed: {url} ({exc})")
+
         return None
 
 
 def tokens(text):
     return {
-        x for x in re.findall(r"[a-z0-9]+", (text or "").lower())
-        if len(x) >= 3
+        x
+        for x in re.findall(
+            r"[a-z0-9]+",
+            (text or "").lower()
+        )
+        if len(x) >= 2
     }
 
 
 def match_score(name, text):
     wanted = tokens(name)
     available = tokens(text)
+
     return len(wanted & available) if wanted else 0
 
 
-# ---------------------- Read source JSON ----------------------
+# ============================================================
+# READ INPUT JSON
+# ============================================================
 
 INVALID = {
-    "", "none", "null", "n/a", "na", "unknown",
-    "not available", "not specified", "etc", "others"
+    "",
+    "none",
+    "null",
+    "n/a",
+    "na",
+    "unknown",
+    "not available",
+    "not specified",
+    "etc",
+    "others"
 }
 
 DESCRIPTION_STARTS = (
@@ -173,35 +270,63 @@ DESCRIPTION_STARTS = (
 
 
 def read_input():
-    if not INPUT_JSON.exists():
-        raise FileNotFoundError(f"Input JSON not found: {INPUT_JSON}")
 
-    with INPUT_JSON.open("r", encoding="utf-8") as f:
-        data = json.load(f)
+    if not INPUT_JSON.exists():
+
+        raise FileNotFoundError(
+            f"Input JSON not found: {INPUT_JSON}"
+        )
+
+    with INPUT_JSON.open(
+        "r",
+        encoding="utf-8"
+    ) as file:
+
+        data = json.load(file)
 
     if not isinstance(data, dict):
-        raise ValueError("final_one_pager.json must contain a JSON object")
+
+        raise ValueError(
+            "final_one_pager.json must contain a JSON object"
+        )
 
     return data
 
 
 def find_value(data, accepted_keys):
+
     if isinstance(data, dict):
-        for k, v in data.items():
-            nk = clean(k).lower().replace(" ", "_").replace("-", "_")
 
-            if nk in accepted_keys and v is not None:
-                return v
+        for key, value in data.items():
 
-        for v in data.values():
-            found = find_value(v, accepted_keys)
+            normalised = (
+                clean(key)
+                .lower()
+                .replace(" ", "_")
+                .replace("-", "_")
+            )
+
+            if normalised in accepted_keys and value is not None:
+                return value
+
+        for value in data.values():
+
+            found = find_value(
+                value,
+                accepted_keys
+            )
 
             if found is not None:
                 return found
 
     elif isinstance(data, list):
+
         for item in data:
-            found = find_value(item, accepted_keys)
+
+            found = find_value(
+                item,
+                accepted_keys
+            )
 
             if found is not None:
                 return found
@@ -210,11 +335,13 @@ def find_value(data, accepted_keys):
 
 
 def names_from(value):
+
     if value is None:
         return []
 
     if isinstance(value, dict):
-        for k in (
+
+        for key in (
             "name",
             "company_name",
             "organisation",
@@ -223,19 +350,25 @@ def names_from(value):
             "customer",
             "competitor"
         ):
-            if value.get(k):
-                return names_from(value[k])
+
+            if value.get(key):
+                return names_from(value[key])
 
         return []
 
     if isinstance(value, list):
+
         raw = []
 
         for item in value:
             raw.extend(names_from(item))
 
     elif isinstance(value, str):
-        raw = re.split(r"[,;\n]+", value)
+
+        raw = re.split(
+            r"[,;\n]+",
+            value
+        )
 
     else:
         return []
@@ -244,26 +377,39 @@ def names_from(value):
     seen = set()
 
     for item in raw:
+
         name = clean(item)
         low = name.lower()
 
-        if low in INVALID or len(name) > 75 or len(name.split()) > 10:
+        if low in INVALID:
             continue
 
-        if any(p in low for p in DESCRIPTION_STARTS):
+        if len(name) > 75 or len(name.split()) > 10:
             continue
 
-        k = key_name(name)
+        if any(
+            phrase in low
+            for phrase in DESCRIPTION_STARTS
+        ):
+            continue
 
-        if k and k not in seen:
+        key = key_name(name)
+
+        if key and key not in seen:
+
             output.append(name)
-            seen.add(k)
+            seen.add(key)
 
     return output
 
 
 def extract_groups(data):
-    company = data.get("company") if isinstance(data.get("company"), dict) else data
+
+    company = (
+        data.get("company")
+        if isinstance(data.get("company"), dict)
+        else data
+    )
 
     company_name = (
         company.get("company_name")
@@ -272,26 +418,41 @@ def extract_groups(data):
     )
 
     groups = {
-        "company": names_from(company_name)[:1],
+
+        "company": names_from(
+            company_name
+        )[:1],
 
         "gtm_partners": names_from(
             find_value(
                 data,
-                {"gtm_partners", "gtm_partner", "go_to_market_partners"}
+                {
+                    "gtm_partners",
+                    "gtm_partner",
+                    "go_to_market_partners"
+                }
             )
         )[:MAX_PER_CATEGORY],
 
         "customers": names_from(
             find_value(
                 data,
-                {"key_customers", "customers", "customer_names"}
+                {
+                    "key_customers",
+                    "customers",
+                    "customer_names"
+                }
             )
         )[:MAX_PER_CATEGORY],
 
         "competitors": names_from(
             find_value(
                 data,
-                {"competitors", "main_competitors", "competitor_names"}
+                {
+                    "competitors",
+                    "main_competitors",
+                    "competitor_names"
+                }
             )
         )[:MAX_PER_CATEGORY],
     }
@@ -299,55 +460,87 @@ def extract_groups(data):
     section("ORGANISATIONS FOUND IN INPUT JSON")
 
     for category, values in groups.items():
+
         log(f"{category}: {values}")
 
     return groups
 
 
+# ============================================================
+# GET WEBSITE FROM JSON
+# ============================================================
+
 def supplied_website(data, organisation, category):
+
+    # Main company: use its supplied website URL.
+
     if category == "company":
+
         company = (
             data.get("company")
             if isinstance(data.get("company"), dict)
             else data
         )
 
-        for k in (
+        for key in (
             "website",
             "company_website",
             "official_website",
             "website_url"
         ):
-            if company.get(k):
-                return normalise_url(company[k])
+
+            if company.get(key):
+
+                return normalise_url(
+                    company[key]
+                )
 
         return None
+
+    # Other organisations:
+    # Search JSON for a matching organisation object with a URL.
 
     target = key_name(organisation)
 
     def walk(obj):
-        if isinstance(obj, dict):
-            nm = obj.get("name") or obj.get("company_name")
 
-            if nm and key_name(nm) == target:
-                for k in (
+        if isinstance(obj, dict):
+
+            organisation_name = (
+                obj.get("name")
+                or obj.get("company_name")
+            )
+
+            if (
+                organisation_name
+                and key_name(organisation_name) == target
+            ):
+
+                for key in (
                     "website",
                     "company_website",
                     "official_website",
                     "website_url"
                 ):
-                    if obj.get(k):
-                        return normalise_url(obj[k])
 
-            for v in obj.values():
-                found = walk(v)
+                    if obj.get(key):
+
+                        return normalise_url(
+                            obj[key]
+                        )
+
+            for value in obj.values():
+
+                found = walk(value)
 
                 if found:
                     return found
 
         elif isinstance(obj, list):
-            for v in obj:
-                found = walk(v)
+
+            for item in obj:
+
+                found = walk(item)
 
                 if found:
                     return found
@@ -357,36 +550,55 @@ def supplied_website(data, organisation, category):
     return walk(data)
 
 
-# ---------------- Website discovery and identity check ----------------
+# ============================================================
+# WEBSITE DISCOVERY
+# ============================================================
 
 def search_candidates(name):
+
     if DDGS is None:
-        log("DDGS missing: install the ddgs package to discover websites.")
+
+        log(
+            "DDGS missing. Install it using: pip install ddgs"
+        )
+
         return []
 
     found = []
 
     try:
+
         with DDGS() as ddgs:
-            queries = (
+
+            queries = [
                 f'"{name}" official website',
-                f'"{name}" company official site'
-            )
+                f'"{name}" company official site',
+                f'{name} company homepage'
+            ]
 
             for query in queries:
+
                 try:
-                    results = ddgs.text(query, max_results=10)
+
+                    results = ddgs.text(
+                        query,
+                        max_results=10
+                    )
 
                 except Exception as exc:
+
                     log(f"Search failed: {exc}")
                     continue
 
                 for result in results or []:
+
                     url = normalise_url(
-                        result.get("href") or result.get("url")
+                        result.get("href")
+                        or result.get("url")
                     )
 
                     if url:
+
                         found.append({
                             "url": url,
                             "title": result.get("title", ""),
@@ -394,89 +606,257 @@ def search_candidates(name):
                         })
 
     except Exception as exc:
+
         log(f"Website search failed: {exc}")
 
     unique = {}
 
     for item in found:
-        unique.setdefault(domain(item["url"]), item)
+
+        host = domain(item["url"])
+
+        if host:
+            unique.setdefault(host, item)
 
     return list(unique.values())
 
 
-def verify_homepage(name, url):
+# ============================================================
+# WEBSITE VERIFICATION
+# ============================================================
+
+def verify_homepage(
+    name,
+    url,
+    search_title="",
+    search_body="",
+    trust_supplied=False
+):
+
     response = fetch(url)
 
     if not response:
+
+        log(f"Could not access website: {url}")
+
         return None
 
-    ctype = response["headers"].get("Content-Type", "").lower()
+    final_url = response["url"]
+    host = domain(final_url)
+
+    ctype = response["headers"].get(
+        "Content-Type",
+        ""
+    ).lower()
 
     if ctype and "html" not in ctype:
+
+        log(f"Not an HTML homepage: {final_url}")
+
         return None
 
-    soup = BeautifulSoup(response["content"], "html.parser")
+    soup = BeautifulSoup(
+        response["content"],
+        "html.parser"
+    )
 
-    title = soup.title.get_text(" ", strip=True) if soup.title else ""
+    title = (
+        soup.title.get_text(" ", strip=True)
+        if soup.title
+        else ""
+    )
 
     desc_tag = soup.find(
         "meta",
-        attrs={"name": re.compile("^description$", re.I)}
+        attrs={
+            "name": re.compile(
+                "^description$",
+                re.I
+            )
+        }
     )
 
-    desc = desc_tag.get("content", "") if desc_tag else ""
+    desc = (
+        desc_tag.get("content", "")
+        if desc_tag
+        else ""
+    )
 
     og = soup.find(
         "meta",
-        attrs={"property": "og:site_name"}
+        attrs={
+            "property": "og:site_name"
+        }
     )
 
-    site_name = og.get("content", "") if og else ""
+    site_name = (
+        og.get("content", "")
+        if og
+        else ""
+    )
 
     headings = " ".join(
-        x.get_text(" ", strip=True)
-        for x in soup.find_all(["h1", "h2"])[:8]
+        item.get_text(" ", strip=True)
+        for item in soup.find_all(
+            ["h1", "h2"]
+        )[:10]
     )
 
-    host = domain(response["url"])
+    # The company website was supplied directly in JSON.
+    # Do not reject it just because the company name is absent
+    # from its homepage title.
 
-    score = match_score(
-        name,
-        " ".join([title, desc, site_name, headings, host])
+    if trust_supplied:
+
+        log(
+            f"Accepted supplied website: {final_url}"
+        )
+
+        return final_url, soup
+
+    name_normal = key_name(name)
+
+    page_text = " ".join([
+        title,
+        desc,
+        site_name,
+        headings,
+        host
+    ])
+
+    search_text = " ".join([
+        search_title,
+        search_body
+    ])
+
+    page_normal = key_name(page_text)
+    search_normal = key_name(search_text)
+
+    host_normal = key_name(
+        host.split(".")[0]
     )
 
-    wanted = tokens(name)
+    exact_page_match = bool(
+        name_normal and name_normal in page_normal
+    )
 
-    if len(wanted) >= 2 and score < 2:
-        return None
+    exact_search_match = bool(
+        name_normal and name_normal in search_normal
+    )
 
-    if len(wanted) == 1 and score < 1:
-        return None
+    domain_match = bool(
+        name_normal and name_normal in host_normal
+    )
 
-    return response["url"], soup
+    title_similarity = (
+        SequenceMatcher(
+            None,
+            name_normal,
+            key_name(title)
+        ).ratio()
+        if title
+        else 0
+    )
+
+    search_similarity = (
+        SequenceMatcher(
+            None,
+            name_normal,
+            key_name(search_title)
+        ).ratio()
+        if search_title
+        else 0
+    )
+
+    score = 0
+
+    if exact_page_match:
+        score += 4
+
+    if exact_search_match:
+        score += 3
+
+    if domain_match:
+        score += 4
+
+    if title_similarity >= 0.65:
+        score += 2
+
+    if search_similarity >= 0.65:
+        score += 2
+
+    if match_score(name, page_text) >= 1:
+        score += 1
+
+    if match_score(name, search_text) >= 1:
+        score += 1
+
+    log(
+        f"Website verification: {final_url} | "
+        f"score={score} | title={title}"
+    )
+
+    if score >= 3:
+
+        return final_url, soup
+
+    log(
+        f"Website identity could not be confirmed: {final_url}"
+    )
+
+    return None
 
 
 def discover_website(name, supplied=None):
-    log(f"\nFinding official website for: {name}")
 
-    options = []
+    log(
+        f"\nFinding official website for: {name}"
+    )
+
+    # --------------------------------------------------------
+    # STEP 1: Try website supplied in JSON.
+    # --------------------------------------------------------
 
     if supplied:
-        options.append({
-            "url": supplied,
-            "title": "URL supplied in input",
-            "body": ""
-        })
 
-    options.extend(search_candidates(name))
+        log(
+            f"Trying supplied website: {supplied}"
+        )
+
+        verified = verify_homepage(
+            name,
+            supplied,
+            trust_supplied=True
+        )
+
+        if verified:
+            return verified[0]
+
+        log(
+            "Supplied website could not be accessed."
+        )
+
+    # --------------------------------------------------------
+    # STEP 2: Search for other organisations.
+    # --------------------------------------------------------
+
+    options = search_candidates(name)
+
+    if not options:
+
+        log(
+            f"No search results found for {name}."
+        )
+
+        return None
 
     options.sort(
-        key=lambda x: match_score(
+        key=lambda item: match_score(
             name,
             " ".join([
-                x.get("title", ""),
-                x.get("body", ""),
-                x["url"]
+                item.get("title", ""),
+                item.get("body", ""),
+                item["url"]
             ])
         ),
         reverse=True
@@ -484,35 +864,70 @@ def discover_website(name, supplied=None):
 
     visited = set()
 
-    for item in options[:15]:
-        host = domain(item["url"])
+    blocked_domains = (
+        "facebook.com",
+        "linkedin.com",
+        "instagram.com",
+        "twitter.com",
+        "x.com",
+        "youtube.com",
+        "wikipedia.org",
+        "crunchbase.com",
+        "bloomberg.com"
+    )
+
+    for item in options[:20]:
+
+        url = item["url"]
+        host = domain(url)
 
         if not host or host in visited:
             continue
 
         visited.add(host)
 
-        verified = verify_homepage(name, item["url"])
+        if any(
+            host == blocked
+            or host.endswith("." + blocked)
+            for blocked in blocked_domains
+        ):
+            continue
+
+        verified = verify_homepage(
+            name,
+            url,
+            search_title=item.get("title", ""),
+            search_body=item.get("body", "")
+        )
 
         if verified:
-            log(f"Website accepted: {verified[0]}")
+
+            log(
+                f"Official website accepted: {verified[0]}"
+            )
+
             return verified[0]
 
-        log(f"Website rejected/not verified: {item['url']}")
+    log(
+        f"No verified official website found for {name}."
+    )
 
-    log(f"No sufficiently verified official website found for {name}.")
     return None
 
 
-# ---------------------- Website logo assets ----------------------
+# ============================================================
+# LOGO CANDIDATE COLLECTION
+# ============================================================
 
 def add_candidate(items, url, source, priority):
+
     if not url:
         return
 
     url = str(url).strip()
 
     if url.startswith("//"):
+
         url = "https:" + url
 
     elif not url.startswith((
@@ -520,12 +935,19 @@ def add_candidate(items, url, source, priority):
         "https://",
         "data:image/svg+xml"
     )):
+
         return
 
     for old in items:
+
         if old["url"] == url:
+
             if priority > old["priority"]:
-                old.update(source=source, priority=priority)
+
+                old.update(
+                    source=source,
+                    priority=priority
+                )
 
             return
 
@@ -537,34 +959,45 @@ def add_candidate(items, url, source, priority):
 
 
 def walk_jsonld(value, base, items):
+
     if isinstance(value, dict):
-        for k, v in value.items():
-            if str(k).lower() == "logo":
-                vals = []
 
-                if isinstance(v, str):
-                    vals.append(v)
+        for key, item in value.items():
 
-                elif isinstance(v, dict):
-                    vals.extend(
-                        v[x]
-                        for x in ("url", "contentUrl")
-                        if v.get(x)
+            if str(key).lower() == "logo":
+
+                values = []
+
+                if isinstance(item, str):
+
+                    values.append(item)
+
+                elif isinstance(item, dict):
+
+                    values.extend(
+                        item[key]
+                        for key in ("url", "contentUrl")
+                        if item.get(key)
                     )
 
-                elif isinstance(v, list):
-                    for x in v:
-                        if isinstance(x, str):
-                            vals.append(x)
+                elif isinstance(item, list):
 
-                        elif isinstance(x, dict):
-                            vals.extend(
-                                x[y]
-                                for y in ("url", "contentUrl")
-                                if x.get(y)
+                    for entry in item:
+
+                        if isinstance(entry, str):
+
+                            values.append(entry)
+
+                        elif isinstance(entry, dict):
+
+                            values.extend(
+                                entry[key]
+                                for key in ("url", "contentUrl")
+                                if entry.get(key)
                             )
 
-                for value_url in vals:
+                for value_url in values:
+
                     add_candidate(
                         items,
                         urljoin(base, value_url),
@@ -572,50 +1005,88 @@ def walk_jsonld(value, base, items):
                         125
                     )
 
-            walk_jsonld(v, base, items)
+            walk_jsonld(
+                item,
+                base,
+                items
+            )
 
     elif isinstance(value, list):
-        for x in value:
-            walk_jsonld(x, base, items)
+
+        for item in value:
+
+            walk_jsonld(
+                item,
+                base,
+                items
+            )
 
 
 def collect_candidates(name, website):
+
     response = fetch(website)
 
     if not response:
         return []
 
-    soup = BeautifulSoup(response["content"], "html.parser")
+    soup = BeautifulSoup(
+        response["content"],
+        "html.parser"
+    )
+
     base = response["url"]
+
     items = []
+
+    # JSON-LD logos.
 
     for script in soup.find_all(
         "script",
-        attrs={"type": "application/ld+json"}
+        attrs={
+            "type": "application/ld+json"
+        }
     ):
+
         try:
-            raw = script.string or script.get_text()
+
+            raw = (
+                script.string
+                or script.get_text()
+            )
 
             if raw:
-                walk_jsonld(json.loads(raw), base, items)
+
+                walk_jsonld(
+                    json.loads(raw),
+                    base,
+                    items
+                )
 
         except Exception:
             pass
 
-    for selector, priority, source in [
+    # Metadata candidates.
+
+    metadata = [
         ('meta[property="og:logo"]', 110, "meta-og-logo"),
         ('meta[name="twitter:image"]', 35, "meta-twitter-image"),
-        ('meta[property="og:image"]', 30, "meta-og-image"),
-    ]:
+        ('meta[property="og:image"]', 30, "meta-og-image")
+    ]
+
+    for selector, priority, source in metadata:
+
         tag = soup.select_one(selector)
 
         if tag and tag.get("content"):
+
             add_candidate(
                 items,
                 urljoin(base, tag["content"]),
                 source,
                 priority
             )
+
+    # Header and branding containers.
 
     selectors = [
         "header",
@@ -632,20 +1103,29 @@ def collect_candidates(name, website):
     containers = []
 
     for selector in selectors:
+
         try:
-            containers.extend(soup.select(selector))
+
+            containers.extend(
+                soup.select(selector)
+            )
+
         except Exception:
             pass
 
     seen = set()
 
     for box in containers:
+
         if id(box) in seen:
             continue
 
         seen.add(id(box))
 
+        # Header images.
+
         for img in box.find_all("img"):
+
             desc = " ".join([
                 str(img.get("alt", "")),
                 " ".join(img.get("class", [])),
@@ -653,7 +1133,10 @@ def collect_candidates(name, website):
                 str(img.get("src", ""))
             ]).lower()
 
-            if not re.search(r"logo|brand|wordmark|site.?name", desc):
+            if not re.search(
+                r"logo|brand|wordmark|site.?name",
+                desc
+            ):
                 continue
 
             for attr in (
@@ -662,7 +1145,9 @@ def collect_candidates(name, website):
                 "data-lazy-src",
                 "data-original"
             ):
+
                 if img.get(attr):
+
                     add_candidate(
                         items,
                         urljoin(base, img[attr]),
@@ -671,7 +1156,13 @@ def collect_candidates(name, website):
                     )
 
             if img.get("srcset"):
-                src = img["srcset"].split(",")[-1].strip().split()[0]
+
+                src = (
+                    img["srcset"]
+                    .split(",")[-1]
+                    .strip()
+                    .split()[0]
+                )
 
                 add_candidate(
                     items,
@@ -680,15 +1171,23 @@ def collect_candidates(name, website):
                     115
                 )
 
+        # Inline SVG logos.
+
         for svg in box.find_all("svg"):
-            # Avoid treating search, menu, social, and utility icons as logos.
+
             svg_context = " ".join([
                 str(svg.get("class", "")),
                 str(svg.get("id", "")),
                 str(svg.get("aria-label", "")),
                 str(svg.get("role", "")),
-                str(svg.parent.get("class", "") if svg.parent else ""),
-                str(svg.parent.get("id", "") if svg.parent else "")
+                str(
+                    svg.parent.get("class", "")
+                    if svg.parent else ""
+                ),
+                str(
+                    svg.parent.get("id", "")
+                    if svg.parent else ""
+                )
             ]).lower()
 
             if not re.search(
@@ -698,7 +1197,8 @@ def collect_candidates(name, website):
                 continue
 
             if re.search(
-                r"search|menu|social|facebook|twitter|instagram|linkedin|close|chevron|arrow|icon",
+                r"search|menu|social|facebook|twitter|"
+                r"instagram|linkedin|close|chevron|arrow|icon",
                 svg_context
             ):
                 continue
@@ -706,13 +1206,16 @@ def collect_candidates(name, website):
             svg_text = str(svg)
 
             if "xmlns=" not in svg_text:
+
                 svg_text = svg_text.replace(
                     "<svg",
                     '<svg xmlns="http://www.w3.org/2000/svg"',
                     1
                 )
 
-            encoded = base64.b64encode(svg_text.encode()).decode()
+            encoded = base64.b64encode(
+                svg_text.encode()
+            ).decode()
 
             add_candidate(
                 items,
@@ -721,7 +1224,10 @@ def collect_candidates(name, website):
                 132
             )
 
+        # CSS background images.
+
         for element in box.find_all(True):
+
             desc = " ".join([
                 str(element.get("class", "")),
                 str(element.get("id", "")),
@@ -729,11 +1235,13 @@ def collect_candidates(name, website):
             ]).lower()
 
             if re.search(r"logo|brand", desc):
+
                 for value in re.findall(
                     r"url\(['\"]?(.*?)['\"]?\)",
                     element.get("style", ""),
                     re.I
                 ):
+
                     add_candidate(
                         items,
                         urljoin(base, value),
@@ -741,21 +1249,32 @@ def collect_candidates(name, website):
                         100
                     )
 
-    # Read linked stylesheets, but only CSS selectors explicitly
-    # associated with branding.
-    for link in soup.find_all("link", rel=True):
+    # Linked stylesheets.
+
+    for link in soup.find_all(
+        "link",
+        rel=True
+    ):
+
         rel = link.get("rel", [])
 
         if isinstance(rel, str):
             rel = [rel]
 
-        if "stylesheet" not in [x.lower() for x in rel]:
+        if "stylesheet" not in [
+            value.lower()
+            for value in rel
+        ]:
             continue
 
         if not link.get("href"):
             continue
 
-        css_url = urljoin(base, link["href"])
+        css_url = urljoin(
+            base,
+            link["href"]
+        )
+
         css = fetch(css_url)
 
         if not css:
@@ -770,6 +1289,7 @@ def collect_candidates(name, website):
             r"([^{}]+)\{([^{}]+)\}",
             css_text
         ):
+
             if not re.search(
                 r"logo|brand|site.?header|navbar",
                 selector,
@@ -782,7 +1302,9 @@ def collect_candidates(name, website):
                 rules,
                 re.I
             ):
+
                 if not value.startswith("data:"):
+
                     add_candidate(
                         items,
                         urljoin(css_url, value),
@@ -790,14 +1312,23 @@ def collect_candidates(name, website):
                         90
                     )
 
-    # Favicon is deliberately last priority.
-    for link in soup.find_all("link", rel=True):
+    # Favicon fallback.
+
+    for link in soup.find_all(
+        "link",
+        rel=True
+    ):
+
         rel = link.get("rel", [])
 
         if isinstance(rel, str):
             rel = [rel]
 
-        if "icon" in " ".join(rel).lower() and link.get("href"):
+        if (
+            "icon" in " ".join(rel).lower()
+            and link.get("href")
+        ):
+
             add_candidate(
                 items,
                 urljoin(base, link["href"]),
@@ -805,24 +1336,44 @@ def collect_candidates(name, website):
                 1
             )
 
-    log(f"Official website candidates for {name}: {len(items)}")
+    log(
+        f"Official website candidates for {name}: {len(items)}"
+    )
 
     return items
+
+
+# ============================================================
+# JAVASCRIPT-RENDERED LOGO CANDIDATES
+# ============================================================
+
 def browser_candidates(name, website):
+
     items = []
 
     if sync_playwright is None:
-        log("Playwright unavailable; skipping JavaScript-rendered assets.")
+
+        log(
+            "Playwright unavailable; skipping browser extraction."
+        )
+
         return items
 
     browser = None
 
     try:
+
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
+
+            browser = p.chromium.launch(
+                headless=True
+            )
 
             page = browser.new_page(
-                viewport={"width": 1440, "height": 1000},
+                viewport={
+                    "width": 1440,
+                    "height": 1000
+                },
                 device_scale_factor=2
             )
 
@@ -847,22 +1398,27 @@ def browser_candidates(name, website):
                 }))
             """)
 
-            for x in imgs:
+            for item in imgs:
+
                 desc = " ".join([
-                    x.get("alt", ""),
-                    x.get("cls", ""),
-                    x.get("src", "")
+                    item.get("alt", ""),
+                    item.get("cls", ""),
+                    item.get("src", "")
                 ]).lower()
 
                 if (
-                    x.get("src")
-                    and x.get("w", 0) >= MIN_WIDTH
-                    and x.get("h", 0) >= MIN_HEIGHT
-                    and re.search(r"logo|brand|wordmark", desc)
+                    item.get("src")
+                    and item.get("w", 0) >= MIN_WIDTH
+                    and item.get("h", 0) >= MIN_HEIGHT
+                    and re.search(
+                        r"logo|brand|wordmark",
+                        desc
+                    )
                 ):
+
                     add_candidate(
                         items,
-                        x["src"],
+                        item["src"],
                         "browser-header-logo",
                         130
                     )
@@ -892,6 +1448,7 @@ def browser_candidates(name, website):
             """)
 
             for item in svgs:
+
                 desc = " ".join([
                     item.get("cls", ""),
                     item.get("id", ""),
@@ -906,7 +1463,8 @@ def browser_candidates(name, website):
                     continue
 
                 if re.search(
-                    r"search|menu|social|facebook|twitter|instagram|linkedin|close|chevron|arrow|icon",
+                    r"search|menu|social|facebook|twitter|"
+                    r"instagram|linkedin|close|chevron|arrow|icon",
                     desc
                 ):
                     continue
@@ -923,10 +1481,15 @@ def browser_candidates(name, website):
                 )
 
     except Exception as exc:
-        log(f"Browser extraction issue for {name}: {exc}")
+
+        log(
+            f"Browser extraction issue for {name}: {exc}"
+        )
 
     finally:
+
         if browser:
+
             try:
                 browser.close()
             except Exception:
@@ -935,32 +1498,54 @@ def browser_candidates(name, website):
     return items
 
 
-# ----------------------- Download and image validation -----------------------
+# ============================================================
+# CANDIDATE SCORING
+# ============================================================
 
 def score_candidate(item):
-    score = int(item.get("priority", 0))
 
-    url = item.get("url", "").lower()
-    source = item.get("source", "").lower()
+    score = int(
+        item.get("priority", 0)
+    )
 
-    if any(x in url for x in ("logo", "wordmark", "brand")):
+    url = item.get(
+        "url",
+        ""
+    ).lower()
+
+    source = item.get(
+        "source",
+        ""
+    ).lower()
+
+    if any(
+        value in url
+        for value in (
+            "logo",
+            "wordmark",
+            "brand"
+        )
+    ):
         score += 12
 
-    if any(x in url for x in (
-        "avatar",
-        "profile",
-        "banner",
-        "cover",
-        "hero",
-        "thumbnail",
-        "social",
-        "share",
-        "campaign",
-        "product"
-    )):
+    if any(
+        value in url
+        for value in (
+            "avatar",
+            "profile",
+            "banner",
+            "cover",
+            "hero",
+            "thumbnail",
+            "social",
+            "share",
+            "campaign",
+            "product"
+        )
+    ):
         score -= 65
 
-    if any(x in source for x in ("og-image", "twitter-image")):
+    if "og-image" in source or "twitter-image" in source:
         score -= 55
 
     if "favicon" in source or "favicon" in url:
@@ -969,19 +1554,35 @@ def score_candidate(item):
     return score
 
 
+# ============================================================
+# DOWNLOAD AND IMAGE VALIDATION
+# ============================================================
+
 def download(item):
+
     url = item["url"]
 
     try:
-        if url.startswith("data:image/svg+xml;base64,"):
+
+        if url.startswith(
+            "data:image/svg+xml;base64,"
+        ):
+
             return (
-                base64.b64decode(url.split(",", 1)[1]),
+                base64.b64decode(
+                    url.split(",", 1)[1]
+                ),
                 "image/svg+xml"
             )
 
-        if url.startswith("data:image/svg+xml,"):
+        if url.startswith(
+            "data:image/svg+xml,"
+        ):
+
             return (
-                unquote(url.split(",", 1)[1]).encode(),
+                unquote(
+                    url.split(",", 1)[1]
+                ).encode(),
                 "image/svg+xml"
             )
 
@@ -1008,59 +1609,84 @@ def download(item):
         return data, ctype
 
     except Exception as exc:
-        log(f"Asset download failed: {exc}")
+
+        log(
+            f"Asset download failed: {exc}"
+        )
+
         return None, None
 
 
 def is_svg(data, ctype):
+
     head = data[:2000].lstrip().lower()
 
     return (
         "svg" in (ctype or "")
         or b"<svg" in head
-        or (b"<?xml" in head and b"<svg" in head)
+        or (
+            b"<?xml" in head
+            and b"<svg" in head
+        )
     )
 
 
 def svg_png(data):
+
     if sync_playwright is None:
         return None
 
     browser = None
 
     try:
-        svg = data.decode("utf-8", errors="replace")
+
+        svg = data.decode(
+            "utf-8",
+            errors="replace"
+        )
 
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
+
+            browser = p.chromium.launch(
+                headless=True
+            )
 
             page = browser.new_page(
-                viewport={"width": 1600, "height": 1000},
+                viewport={
+                    "width": 1600,
+                    "height": 1000
+                },
                 device_scale_factor=2
             )
 
             page.set_content(
                 "<html><body style='margin:0;background:transparent'>"
-                + svg +
-                "</body></html>"
+                + svg
+                + "</body></html>"
             )
 
-            loc = page.locator("svg").first
+            locator = page.locator("svg").first
 
-            if not loc.count():
+            if not locator.count():
                 return None
 
-            return loc.screenshot(
+            return locator.screenshot(
                 type="png",
                 omit_background=True
             )
 
     except Exception as exc:
-        log(f"SVG rasterisation failed: {exc}")
+
+        log(
+            f"SVG rasterisation failed: {exc}"
+        )
+
         return None
 
     finally:
+
         if browser:
+
             try:
                 browser.close()
             except Exception:
@@ -1068,14 +1694,20 @@ def svg_png(data):
 
 
 def decode(data, ctype):
+
     try:
+
         if is_svg(data, ctype):
+
             data = svg_png(data)
 
             if not data:
                 return None
 
-        image = Image.open(BytesIO(data))
+        image = Image.open(
+            BytesIO(data)
+        )
+
         image.load()
 
         return image.convert("RGBA")
@@ -1085,23 +1717,28 @@ def decode(data, ctype):
         OSError,
         ValueError
     ) as exc:
-        log(f"Invalid image: {exc}")
+
+        log(
+            f"Invalid image: {exc}"
+        )
+
         return None
 
 
 def validate(image):
+
     if image is None:
         return False, "cannot decode"
 
-    w, h = image.size
+    width, height = image.size
 
-    if w < MIN_WIDTH or h < MIN_HEIGHT:
+    if width < MIN_WIDTH or height < MIN_HEIGHT:
         return False, "too small"
 
-    if w > 12000 or h > 12000:
+    if width > 12000 or height > 12000:
         return False, "dimensions too large"
 
-    ratio = w / max(h, 1)
+    ratio = width / max(height, 1)
 
     if ratio < 0.12 or ratio > 10:
         return False, "unlikely logo aspect ratio"
@@ -1113,17 +1750,20 @@ def validate(image):
 
 
 def image_score(image):
-    # Dimensions are a small tie-breaker, not proof that an image is a logo.
-    w, h = image.size
 
-    score = min((w * h) / 50000, 8)
+    width, height = image.size
 
-    ratio = w / max(h, 1)
+    score = min(
+        (width * height) / 50000,
+        8
+    )
+
+    ratio = width / max(height, 1)
 
     if 0.45 <= ratio <= 6:
         score += 5
 
-    if w >= 180 and h >= 45:
+    if width >= 180 and height >= 45:
         score += 3
 
     if ratio > 8 or ratio < 0.2:
@@ -1133,10 +1773,13 @@ def image_score(image):
 
 
 def extension(data, ctype, url):
+
     if is_svg(data, ctype):
         return ".svg"
 
-    suffix = Path(urlparse(url).path).suffix.lower()
+    suffix = Path(
+        urlparse(url).path
+    ).suffix.lower()
 
     if suffix in {
         ".png",
@@ -1149,20 +1792,32 @@ def extension(data, ctype, url):
         return suffix
 
     try:
-        image_format = Image.open(BytesIO(data)).format
+
+        image_format = Image.open(
+            BytesIO(data)
+        ).format
 
         return {
             "PNG": ".png",
             "JPEG": ".jpg",
             "WEBP": ".webp",
             "GIF": ".gif"
-        }.get(image_format, ".img")
+        }.get(
+            image_format,
+            ".img"
+        )
 
     except Exception:
+
         return ".img"
 
 
+# ============================================================
+# SELECT AND SAVE BEST LOGO
+# ============================================================
+
 def save_best(name, category, candidates):
+
     ranked = sorted(
         candidates,
         key=score_candidate,
@@ -1171,12 +1826,17 @@ def save_best(name, category, candidates):
 
     valid_candidates = []
 
-    for idx, item in enumerate(ranked, 1):
+    for index, item in enumerate(
+        ranked,
+        1
+    ):
+
         candidate_score = score_candidate(item)
 
         log(
-            f"Checking candidate {idx}/{len(ranked)}: "
-            f"{item['source']} (score {candidate_score})"
+            f"Checking candidate {index}/{len(ranked)}: "
+            f"{item['source']} "
+            f"(score {candidate_score})"
         )
 
         data, ctype = download(item)
@@ -1184,15 +1844,25 @@ def save_best(name, category, candidates):
         if not data:
             continue
 
-        image = decode(data, ctype)
+        image = decode(
+            data,
+            ctype
+        )
 
         valid, reason = validate(image)
 
         if not valid:
-            log(f"Rejected candidate: {reason}")
+
+            log(
+                f"Rejected candidate: {reason}"
+            )
+
             continue
 
-        total = candidate_score + image_score(image)
+        total = (
+            candidate_score
+            + image_score(image)
+        )
 
         valid_candidates.append({
             "score": total,
@@ -1203,7 +1873,11 @@ def save_best(name, category, candidates):
         })
 
     if not valid_candidates:
-        log(f"No valid official-site logo found for {name}.")
+
+        log(
+            f"No valid official-site logo found for {name}."
+        )
+
         return None
 
     valid_candidates.sort(
@@ -1213,26 +1887,30 @@ def save_best(name, category, candidates):
 
     best = valid_candidates[0]
 
-    # Skip if the best candidate does not have enough evidence.
     if best["score"] < MIN_LOGO_CONFIDENCE:
+
         log(
             f"Skipped {name}: confidence too low "
             f"({best['score']:.1f})."
         )
+
         return None
 
-    # Skip when two different candidates have almost the same score.
     if len(valid_candidates) > 1:
+
         second = valid_candidates[1]
 
         if (
-            best["score"] - second["score"] < MIN_WINNING_MARGIN
+            best["score"] - second["score"]
+            < MIN_WINNING_MARGIN
             and best["item"]["url"] != second["item"]["url"]
         ):
+
             log(
                 f"Skipped {name}: ambiguous candidates "
                 f"({best['score']:.1f} vs {second['score']:.1f})."
             )
+
             return None
 
     image = best["image"].convert("RGBA")
@@ -1244,7 +1922,10 @@ def save_best(name, category, candidates):
 
     filename = slug(name)
 
-    png_path = FOLDERS[category] / f"{filename}.png"
+    png_path = (
+        FOLDERS[category]
+        / f"{filename}.png"
+    )
 
     image.save(
         png_path,
@@ -1258,54 +1939,106 @@ def save_best(name, category, candidates):
         best["item"]["url"]
     )
 
-    original_path = ORIGINALS / f"{category}_{filename}{ext}"
+    original_path = (
+        ORIGINALS
+        / f"{category}_{filename}{ext}"
+    )
 
-    original_path.write_bytes(best["data"])
+    original_path.write_bytes(
+        best["data"]
+    )
 
-    log(f"Saved PNG: {png_path}")
-    log(f"Preserved original: {original_path}")
+    log(
+        f"Saved PNG: {png_path}"
+    )
+
+    log(
+        f"Preserved original: {original_path}"
+    )
 
     log(
         f"Source: {best['item']['source']} | "
         f"{best['item']['url']}"
     )
 
-    log(f"Confidence score: {best['score']:.1f}")
+    log(
+        f"Confidence score: {best['score']:.1f}"
+    )
 
     return png_path
 
 
-def process(data, name, category):
-    section(f"PROCESSING {category.upper()}: {name}")
+# ============================================================
+# PROCESS EACH ORGANISATION
+# ============================================================
 
-    site = discover_website(
-        name,
-        supplied_website(data, name, category)
+def process(data, name, category):
+
+    section(
+        f"PROCESSING {category.upper()}: {name}"
     )
 
-    if not site:
-        log("Skipped: official website could not be verified.")
+    website = discover_website(
+        name,
+        supplied_website(
+            data,
+            name,
+            category
+        )
+    )
+
+    if not website:
+
+        log(
+            "Skipped: official website could not be verified."
+        )
+
         return None
 
-    candidates = collect_candidates(name, site)
+    candidates = collect_candidates(
+        name,
+        website
+    )
 
     candidates.extend(
-        browser_candidates(name, site)
+        browser_candidates(
+            name,
+            website
+        )
     )
 
-    # No external image search: avoid unrelated or counterfeit logos.
     if not candidates:
-        log("No logo candidates were exposed by the official website.")
+
+        log(
+            "No logo candidates were exposed by the official website."
+        )
+
         return None
 
-    return save_best(name, category, candidates)
+    return save_best(
+        name,
+        category,
+        candidates
+    )
 
+
+# ============================================================
+# MAIN
+# ============================================================
 
 def main():
-    section("ONE-PAGER OFFICIAL WEBSITE LOGO EXTRACTOR")
 
-    log(f"Project: {ROOT}")
-    log(f"Input:   {INPUT_JSON}")
+    section(
+        "ONE-PAGER OFFICIAL WEBSITE LOGO EXTRACTOR"
+    )
+
+    log(
+        f"Project: {ROOT}"
+    )
+
+    log(
+        f"Input: {INPUT_JSON}"
+    )
 
     data = read_input()
 
@@ -1315,27 +2048,57 @@ def main():
     success = 0
 
     for category, organisations in groups.items():
+
         for organisation in organisations:
+
             attempted += 1
 
             try:
-                if process(data, organisation, category):
+
+                result = process(
+                    data,
+                    organisation,
+                    category
+                )
+
+                if result:
                     success += 1
 
             except Exception as exc:
-                log(f"Unexpected error for {organisation}: {exc}")
+
+                log(
+                    f"Unexpected error for {organisation}: {exc}"
+                )
 
             time.sleep(PAUSE_SECONDS)
 
-    section("EXTRACTION SUMMARY")
+    section(
+        "EXTRACTION SUMMARY"
+    )
 
-    log(f"Attempted: {attempted}")
-    log(f"Successful: {success}")
-    log(f"Not found: {attempted - success}")
-    log(f"Logo folders: {LOGO_ROOT}")
+    log(
+        f"Attempted: {attempted}"
+    )
 
-    log("The original final_one_pager.json was not modified.")
-    log("No additional JSON file was created.")
+    log(
+        f"Successful: {success}"
+    )
+
+    log(
+        f"Not found: {attempted - success}"
+    )
+
+    log(
+        f"Logo folders: {LOGO_ROOT}"
+    )
+
+    log(
+        "The original final_one_pager.json was not modified."
+    )
+
+    log(
+        "No additional JSON file was created."
+    )
 
 
 if __name__ == "__main__":
