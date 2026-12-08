@@ -196,8 +196,198 @@ def get_placeholder(slide, placeholder_index):
     return None
 
 
+
 # ============================================================
-# 7. INSERT TEXT OR CLEAR PLACEHOLDER
+# 7. TEXT FITTING CONFIGURATION
+# ============================================================
+
+MIN_FONT_SIZE = 8
+FONT_REDUCTION_STEP = 0.5
+
+# Approximate average character widths, measured in em units.
+# These are used to estimate how many lines the text needs.
+
+def get_character_width(char):
+
+    if char in "ilI.,:;'|!":
+
+        return 0.28
+
+    if char in "MW@%&":
+
+        return 0.90
+
+    if char == " ":
+
+        return 0.28
+
+    if char.isupper():
+
+        return 0.65
+
+    if char.isdigit():
+
+        return 0.55
+
+    return 0.52
+
+
+# ============================================================
+# 8. ESTIMATE TEXT LINE COUNT
+# ============================================================
+
+def estimate_line_count(text, available_width_pt, font_size):
+
+    if available_width_pt <= 0:
+        return 1
+
+    max_line_width = available_width_pt / font_size
+
+    lines = 0
+
+    for paragraph_text in str(text).split("\n"):
+
+        if not paragraph_text.strip():
+
+            lines += 1
+            continue
+
+        words = paragraph_text.split()
+
+        current_width = 0
+
+        for word in words:
+
+            word_width = sum(
+                get_character_width(char)
+                for char in word
+            )
+
+            space_width = 0.28 if current_width else 0
+
+            if (
+                current_width > 0
+                and current_width + space_width + word_width
+                > max_line_width
+            ):
+
+                lines += 1
+                current_width = word_width
+
+            else:
+
+                current_width += space_width + word_width
+
+        lines += 1
+
+    return max(lines, 1)
+
+
+# ============================================================
+# 9. CALCULATE AVAILABLE TEXT AREA
+# ============================================================
+
+def get_available_text_area(shape):
+
+    text_frame = shape.text_frame
+
+    width_pt = shape.width / 12700
+
+    height_pt = shape.height / 12700
+
+    left_margin = (
+        text_frame.margin_left or 0
+    ) / 12700
+
+    right_margin = (
+        text_frame.margin_right or 0
+    ) / 12700
+
+    top_margin = (
+        text_frame.margin_top or 0
+    ) / 12700
+
+    bottom_margin = (
+        text_frame.margin_bottom or 0
+    ) / 12700
+
+    available_width = (
+        width_pt - left_margin - right_margin
+    )
+
+    available_height = (
+        height_pt - top_margin - bottom_margin
+    )
+
+    return (
+        max(available_width, 1),
+        max(available_height, 1)
+    )
+
+
+# ============================================================
+# 10. GET ORIGINAL FONT SIZE
+# ============================================================
+
+def get_original_font_size(shape):
+
+    text_frame = shape.text_frame
+
+    for paragraph in text_frame.paragraphs:
+
+        for run in paragraph.runs:
+
+            if run.font.size:
+
+                return run.font.size.pt
+
+    # Fallback if template does not specify a run font size.
+    return 12
+
+
+# ============================================================
+# 11. FIT TEXT WITHOUT OVERFLOW
+# ============================================================
+
+def fit_text_to_placeholder(shape, text, original_font_size):
+
+    text_frame = shape.text_frame
+
+    available_width, available_height = (
+        get_available_text_area(shape)
+    )
+
+    font_size = original_font_size
+
+    while font_size >= MIN_FONT_SIZE:
+
+        estimated_lines = estimate_line_count(
+            text,
+            available_width,
+            font_size
+        )
+
+        # Approximate line height.
+        estimated_height = (
+            estimated_lines * font_size * 1.2
+        )
+
+        if estimated_height <= available_height:
+
+            return font_size
+
+        font_size -= FONT_REDUCTION_STEP
+
+    print(
+        f"WARNING: Placeholder {shape.placeholder_format.idx} "
+        f"may still overflow at minimum font size."
+    )
+
+    return MIN_FONT_SIZE
+
+
+# ============================================================
+# 12. INSERT TEXT OR CLEAR PLACEHOLDER
 # ============================================================
 
 def insert_text(slide, placeholder_index, value):
@@ -222,15 +412,40 @@ def insert_text(slide, placeholder_index, value):
     text_frame = shape.text_frame
 
     # --------------------------------------------------------
-    # IMPORTANT:
-    # Clear existing template example/instructional text
-    # BEFORE checking the JSON value.
+    # Capture original template formatting BEFORE clearing.
+    # --------------------------------------------------------
+
+    original_font_size = get_original_font_size(shape)
+
+    original_run_properties = None
+
+    for paragraph in text_frame.paragraphs:
+
+        if paragraph.runs:
+
+            original_run = paragraph.runs[0]
+
+            if original_run._r.rPr is not None:
+
+                original_run_properties = deepcopy(
+                    original_run._r.rPr
+                )
+
+            break
+
+    # --------------------------------------------------------
+    # Clear old template text.
     # --------------------------------------------------------
 
     text_frame.clear()
 
+    # Preserve placeholder dimensions.
+    text_frame.auto_size = MSO_AUTO_SIZE.NONE
+
+    text_frame.word_wrap = True
+
     # --------------------------------------------------------
-    # CASE 1: JSON value is null
+    # Handle null and empty values.
     # --------------------------------------------------------
 
     if value is None:
@@ -242,41 +457,53 @@ def insert_text(slide, placeholder_index, value):
 
         return
 
-    # --------------------------------------------------------
-    # CASE 2: JSON value is an empty string
-    # --------------------------------------------------------
+    value = str(value).strip()
 
-    if isinstance(value, str):
+    if not value:
 
-        value = value.strip()
+        print(
+            f"CLEARED placeholder {placeholder_index}: "
+            "JSON value is empty."
+        )
 
-        if not value:
-
-            print(
-                f"CLEARED placeholder {placeholder_index}: "
-                "JSON value is empty."
-            )
-
-            return
+        return
 
     # --------------------------------------------------------
-    # CASE 3: JSON contains an actual value
+    # Calculate appropriate font size.
+    # --------------------------------------------------------
+
+    fitted_font_size = fit_text_to_placeholder(
+        shape,
+        value,
+        original_font_size
+    )
+
+    # --------------------------------------------------------
+    # Insert text into the original first paragraph.
     # --------------------------------------------------------
 
     paragraph = text_frame.paragraphs[0]
 
-    paragraph.text = str(value).strip()
+    run = paragraph.add_run()
 
-    # Preserve text-fitting behaviour
-    text_frame.auto_size = (
-        MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE
-    )
+    run.text = value
+
+    # Restore original run formatting.
+    if original_run_properties is not None:
+
+        run._r.insert(
+            0,
+            deepcopy(original_run_properties)
+        )
+
+    # Apply the calculated font size.
+    run.font.size = Pt(fitted_font_size)
 
     print(
         f"INSERTED placeholder {placeholder_index}: "
-        f"{value}"
+        f"font={fitted_font_size}pt | "
+        f"text={value}"
     )
-
 
 # ============================================================
 # 8. INSERT COMPANY INFORMATION
