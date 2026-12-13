@@ -1,33 +1,13 @@
 
-import streamlit as st
-import json
-import io
 import base64
-import subprocess
-import tempfile
+import copy
+import json
+import pythoncom
+import win32com.client
+import streamlit as st
+import streamlit.components.v1 as components
 
 from pathlib import Path
-from contextlib import redirect_stdout
-from copy import deepcopy
-
-from document_processing.questionnaire_reader import read_questionnaire
-from llm.questionnaire_extractor import extract_from_questionnaire
-
-from processing.missing_field_detector import detect_missing_fields
-from processing.company_identity import filter_search_results_by_identity
-from processing.merge_results import merge_extractions
-from processing.relevance_filter import filter_chunks_for_missing_fields
-
-from search.ddgs_search import search_missing_fields
-
-from crawlings.crawl4ai_extractor import crawl_search_results
-from crawlings.text_chunker import chunk_crawled_pages
-
-from llm.web_extractor import extract_from_web
-
-from pptx_generation import logo_extractor
-from pptx_generation.pptx_generator import generate_presentation
-
 
 # ============================================================
 # 1. PROJECT PATHS
@@ -36,31 +16,88 @@ from pptx_generation.pptx_generator import generate_presentation
 BASE_DIR = Path(__file__).resolve().parent
 
 OUTPUT_DIR = BASE_DIR / "output"
-LOGO_DIR = BASE_DIR / "logo_assets"
 
-TEMPLATE_FILE = (
-    BASE_DIR
-    / "templates"
-    / "company_one_pager_template.pptx"
-)
-
-# The existing PPTX generator reads this filename.
-PPTX_INPUT_JSON = OUTPUT_DIR / "final_one_pager.json"
-
-# Keep the second filename for compatibility with other modules.
+# Logo extractor input JSON
 LOGO_INPUT_JSON = OUTPUT_DIR / "final_one_pager.json"
 
-LOGO_OUTPUT_JSON = OUTPUT_DIR / "final_one pager_with_logos.json"
+# PPTX generator input JSON
+PPTX_INPUT_JSON = OUTPUT_DIR / "final one pager.json"
 
+# Provenance output
 PROVENANCE_FILE = OUTPUT_DIR / "extraction_sources.json"
 
-PPTX_OUTPUT_FILE = OUTPUT_DIR / "one_pager.pptx"
+# Generated PowerPoint and PDF
+PPTX_OUTPUT_FILE = OUTPUT_DIR / "final_one_pager.pptx"
+PDF_OUTPUT_FILE = OUTPUT_DIR / "final_one_pager_preview.pdf"
 
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 
 # ============================================================
-# 2. STREAMLIT CONFIGURATION
+# 2. IMPORT EXISTING BACKEND MODULES
+# ============================================================
+
+# Step 1: Questionnaire reader
+from document_processing.questionnaire_reader import (
+    read_questionnaire
+)
+
+# Step 2: Questionnaire extraction
+from llm.questionnaire_extractor import (
+    extract_from_questionnaire
+)
+
+# Step 3: Missing field detection
+from processing.missing_field_detector import (
+    detect_missing_fields
+)
+
+# Step 4: DDGS search
+from search.ddgs_search import (
+    search_missing_fields
+)
+
+# Step 5: Company identity verification
+from processing.company_identity import (
+    filter_search_results_by_identity
+)
+
+# Step 6: Crawl4AI
+from crawlings.crawl4ai_extractor import (
+    crawl_search_results
+)
+
+# Step 7: Text chunking
+from crawlings.text_chunker import (
+    chunk_crawled_pages
+)
+
+# Step 8: Relevance filtering
+from processing.relevance_filter import (
+    filter_chunks_for_missing_fields
+)
+
+# Step 9: Web extraction
+from llm.web_extractor import (
+    extract_from_web
+)
+
+# Step 10: Merge results
+from processing.merge_results import (
+    merge_extractions
+)
+
+# Step 11: Logo extraction
+from pptx_generation import logo_extractor
+
+# Step 12: PowerPoint generation
+from pptx_generation.pptx_generator import (
+    generate_presentation
+)
+
+
+# ============================================================
+# 3. STREAMLIT CONFIGURATION
 # ============================================================
 
 st.set_page_config(
@@ -71,33 +108,46 @@ st.set_page_config(
 
 
 # ============================================================
-# 3. SESSION STATE
+# 4. SESSION STATE
 # ============================================================
 
-DEFAULT_STATE = {
+DEFAULT_SESSION_VALUES = {
+    "generated_pptx": None,
+    "generated_pdf": None,
     "final_data": None,
     "provenance": None,
-    "generated_pptx": None,
+    "show_editor": False,
     "generation_logs": "",
-    "stage": "input",
-    "preview_version": 0
+    "company_name": "",
+    "product_name": ""
 }
 
-for key, value in DEFAULT_STATE.items():
+for key, value in DEFAULT_SESSION_VALUES.items():
+
     if key not in st.session_state:
         st.session_state[key] = value
 
 
 # ============================================================
-# 4. HELPER FUNCTIONS
+# 5. HELPER FUNCTIONS
 # ============================================================
 
 def save_json(data, file_path):
-    """Save data as formatted JSON."""
+    """
+    Save Python data as formatted JSON.
+    """
 
-    file_path.parent.mkdir(parents=True, exist_ok=True)
+    file_path.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
 
-    with open(file_path, "w", encoding="utf-8") as file:
+    with open(
+        file_path,
+        "w",
+        encoding="utf-8"
+    ) as file:
+
         json.dump(
             data,
             file,
@@ -107,82 +157,274 @@ def save_json(data, file_path):
         )
 
 
-def load_json(file_path):
-    """Read JSON from disk."""
-
-    with open(file_path, "r", encoding="utf-8") as file:
-        return json.load(file)
-
-
 def get_plain_dict(data):
-    """Convert a Pydantic model into a dictionary."""
+    """
+    Convert a Pydantic model into a Python dictionary.
+    """
 
     if hasattr(data, "model_dump"):
         return data.model_dump(mode="json")
 
     if isinstance(data, dict):
-        return data
+        return copy.deepcopy(data)
 
     raise TypeError(
         "Expected a dictionary or Pydantic model."
     )
 
 
-class Tee:
-    """Send print output to both terminal and a memory buffer."""
-
-    def __init__(self, *streams):
-        self.streams = streams
-
-    def write(self, message):
-        for stream in self.streams:
-            stream.write(message)
-            stream.flush()
-
-    def flush(self):
-        for stream in self.streams:
-            stream.flush()
-
-
-def validate_inputs(company_name, product_name, uploaded_file):
+def validate_inputs(
+    company_name,
+    product_name,
+    uploaded_file
+):
+    """
+    Validate frontend inputs.
+    """
 
     if not company_name.strip():
+
         st.error("Please enter the company name.")
         return False
 
     if not product_name.strip():
+
         st.error("Please enter the product name.")
         return False
 
     if uploaded_file is None:
+
         st.error("Please upload a questionnaire.")
         return False
 
     return True
 
 
-def clear_previous_output():
-    """Prevent an older PPTX from being mistaken for the new one."""
+# ============================================================
+# 6. POWERPOINT TO PDF CONVERSION
+# ============================================================
+
+def convert_pptx_to_pdf(pptx_path, pdf_path):
+    """
+    Convert the generated PowerPoint into PDF
+    using Microsoft PowerPoint automation.
+
+    Requires:
+        Microsoft PowerPoint
+        pywin32
+    """
+
+    pptx_path = Path(pptx_path)
+    pdf_path = Path(pdf_path)
+
+    if not pptx_path.exists():
+
+        raise FileNotFoundError(
+            f"PowerPoint file not found: {pptx_path}"
+        )
+
+    pdf_path.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    if pdf_path.exists():
+        pdf_path.unlink()
+
+    powerpoint = None
+    presentation = None
+
+    pythoncom.CoInitialize()
+
+    try:
+
+        print("\nConverting PowerPoint to PDF...")
+
+        powerpoint = win32com.client.DispatchEx(
+            "PowerPoint.Application"
+        )
+
+        powerpoint.Visible = 1
+
+        presentation = powerpoint.Presentations.Open(
+            str(pptx_path.resolve()),
+            ReadOnly=True,
+            Untitled=False,
+            WithWindow=False
+        )
+
+        # 2 = PDF format
+        presentation.ExportAsFixedFormat(
+            str(pdf_path.resolve()),
+            2
+        )
+
+        presentation.Close()
+        presentation = None
+
+        if not pdf_path.exists():
+
+            raise RuntimeError(
+                "PowerPoint did not create the PDF file."
+            )
+
+        print("PDF preview created successfully:")
+        print(pdf_path)
+
+    finally:
+
+        if presentation is not None:
+
+            try:
+                presentation.Close()
+            except Exception:
+                pass
+
+        if powerpoint is not None:
+
+            try:
+                powerpoint.Quit()
+            except Exception:
+                pass
+
+        pythoncom.CoUninitialize()
+
+
+# ============================================================
+# 7. DISPLAY PDF PREVIEW
+# ============================================================
+
+def display_pdf_preview(pdf_path):
+    """
+    Display the PDF inside Streamlit.
+    """
+
+    pdf_path = Path(pdf_path)
+
+    if not pdf_path.exists():
+
+        st.error("PDF preview is unavailable.")
+        return
+
+    with open(pdf_path, "rb") as file:
+
+        pdf_bytes = file.read()
+
+    base64_pdf = base64.b64encode(
+        pdf_bytes
+    ).decode("utf-8")
+
+    pdf_display = f"""
+    <iframe
+        src="data:application/pdf;base64,{base64_pdf}"
+        width="100%"
+        height="750"
+        type="application/pdf"
+        style="border: 1px solid #cccccc; border-radius: 8px;">
+    </iframe>
+    """
+
+    components.html(
+        pdf_display,
+        height=770,
+        scrolling=True
+    )
+
+
+# ============================================================
+# 8. GENERATE LOGOS, PPTX AND PDF
+# ============================================================
+
+def generate_output_files(final_json):
+    """
+    Generate logos, editable PowerPoint and PDF preview.
+
+    This function is used both:
+    1. After initial extraction.
+    2. After the user edits the extracted information.
+    """
+
+    print("\n" + "=" * 65)
+    print("GENERATING ONE-PAGER OUTPUT")
+    print("=" * 65)
+
+    OUTPUT_DIR.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    # Save both JSON filenames expected by the
+    # existing logo extractor and PPTX generator.
+
+    save_json(
+        final_json,
+        LOGO_INPUT_JSON
+    )
+
+    save_json(
+        final_json,
+        PPTX_INPUT_JSON
+    )
+
+    # Remove old outputs to prevent stale downloads.
 
     if PPTX_OUTPUT_FILE.exists():
         PPTX_OUTPUT_FILE.unlink()
 
+    if PDF_OUTPUT_FILE.exists():
+        PDF_OUTPUT_FILE.unlink()
+
+    # --------------------------------------------------------
+    # STEP 1: LOGO EXTRACTION
+    # --------------------------------------------------------
+
+    print("\nSTEP 1: LOGO EXTRACTION")
+
+    # Your existing logo_extractor.py exposes main().
+    # It does not expose run_batch().
+
+    logo_extractor.main()
+
+    print("\nLogo extraction completed.")
+
+    # --------------------------------------------------------
+    # STEP 2: POWERPOINT GENERATION
+    # --------------------------------------------------------
+
+    print("\nSTEP 2: POWERPOINT GENERATION")
+
+    generate_presentation()
+
+    if not PPTX_OUTPUT_FILE.exists():
+
+        raise FileNotFoundError(
+            "PowerPoint generation completed, but the "
+            f"expected file was not found: {PPTX_OUTPUT_FILE}"
+        )
+
+    print("\nPowerPoint generated successfully.")
+
+    # --------------------------------------------------------
+    # STEP 3: PDF CONVERSION
+    # --------------------------------------------------------
+
+    print("\nSTEP 3: PDF CONVERSION")
+
+    convert_pptx_to_pdf(
+        PPTX_OUTPUT_FILE,
+        PDF_OUTPUT_FILE
+    )
+
+    print("\nAll output files generated successfully.")
+
+    return {
+        "pptx": PPTX_OUTPUT_FILE,
+        "pdf": PDF_OUTPUT_FILE
+    }
+
 
 # ============================================================
-# 5. SAVE FINAL JSON FILES
-# ============================================================
-
-def save_final_json(final_data):
-
-    # This is the source used by the existing PPTX generator.
-    save_json(final_data, PPTX_INPUT_JSON)
-
-    # Compatibility copy for the logo extraction pipeline.
-    save_json(final_data, LOGO_INPUT_JSON)
-
-
-# ============================================================
-# 6. INITIAL EXTRACTION PIPELINE
+# 9. MAIN BACKEND PIPELINE
 # ============================================================
 
 def run_one_pager_pipeline(
@@ -193,24 +435,42 @@ def run_one_pager_pipeline(
     status
 ):
     """
-    Run the original extraction pipeline.
+    Execute the complete Company One-Pager pipeline.
 
-    This function is called only during initial generation.
-    Editing and regeneration do not rerun the LLM.
+    Pipeline:
+
+    1. Questionnaire reader
+    2. Questionnaire extractor
+    3. Missing-field detector
+    4. DDGS search
+    5. Company identity verification
+    6. Crawl4AI
+    7. Text chunking
+    8. Relevance filtering
+    9. Web extraction
+    10. Merge results
+    11. Save JSON and provenance
+    12. Logo extraction
+    13. PPTX generation
+    14. PDF conversion
     """
 
     # --------------------------------------------------------
-    # STEP 1: QUESTIONNAIRE READING
+    # STEP 1: QUESTIONNAIRE READER
     # --------------------------------------------------------
 
     status.update(
-        label="Step 1/12: Reading questionnaire...",
+        label="Step 1/10: Reading questionnaire...",
         state="running"
     )
 
     progress.progress(5)
 
-    questionnaire_result = read_questionnaire(uploaded_file)
+    print("\nSTEP 1: READING QUESTIONNAIRE")
+
+    questionnaire_result = read_questionnaire(
+        uploaded_file
+    )
 
     questionnaire_text = questionnaire_result.get(
         "extracted_text",
@@ -218,6 +478,7 @@ def run_one_pager_pipeline(
     )
 
     if not questionnaire_text.strip():
+
         raise ValueError(
             "No readable text was extracted from the questionnaire."
         )
@@ -227,11 +488,13 @@ def run_one_pager_pipeline(
     # --------------------------------------------------------
 
     status.update(
-        label="Step 2/12: Extracting questionnaire information...",
+        label="Step 2/10: Extracting questionnaire information...",
         state="running"
     )
 
-    progress.progress(13)
+    progress.progress(15)
+
+    print("\nSTEP 2: QUESTIONNAIRE EXTRACTION")
 
     (
         questionnaire_data,
@@ -245,15 +508,17 @@ def run_one_pager_pipeline(
     )
 
     # --------------------------------------------------------
-    # STEP 3: MISSING-FIELD DETECTION
+    # STEP 3: MISSING FIELD DETECTION
     # --------------------------------------------------------
 
     status.update(
-        label="Step 3/12: Identifying missing fields...",
+        label="Step 3/10: Identifying missing fields...",
         state="running"
     )
 
-    progress.progress(21)
+    progress.progress(23)
+
+    print("\nSTEP 3: MISSING FIELD DETECTION")
 
     missing_info = detect_missing_fields(
         questionnaire_data
@@ -264,20 +529,33 @@ def run_one_pager_pipeline(
         []
     )
 
+    print("Missing fields:", all_missing_fields)
+
+    # Default values for cases where no web search is needed.
+
+    search_results = {}
+    verified_results = {}
+    crawled_pages = []
+    chunks = []
+    filtered_results = {}
+    web_results = {}
+
     # --------------------------------------------------------
-    # STEP 4: DDGS SEARCH AND IDENTITY VERIFICATION
+    # STEP 4: DDGS SEARCH
     # --------------------------------------------------------
 
     status.update(
-        label="Step 4/12: Searching and verifying webpages...",
+        label="Step 4/10: Searching for missing information...",
         state="running"
     )
 
-    progress.progress(29)
+    progress.progress(32)
+
+    print("\nSTEP 4: DDGS SEARCH")
 
     if all_missing_fields:
 
-        raw_search_results = search_missing_fields(
+        search_results = search_missing_fields(
             company_name=company_name.strip(),
             product_name=product_name.strip(),
             missing_report=missing_info
@@ -285,12 +563,21 @@ def run_one_pager_pipeline(
 
         print("\nRaw DDGS search completed.")
 
-        print("\n" + "=" * 60)
-        print("COMPANY IDENTITY VERIFICATION")
-        print("=" * 60)
+        # ----------------------------------------------------
+        # STEP 5: COMPANY IDENTITY VERIFICATION
+        # ----------------------------------------------------
+
+        status.update(
+            label="Step 5/10: Verifying company identity...",
+            state="running"
+        )
+
+        progress.progress(40)
+
+        print("\nCOMPANY IDENTITY VERIFICATION")
 
         verified_results = filter_search_results_by_identity(
-            search_output=raw_search_results,
+            search_output=search_results,
             company_name=company_name.strip(),
             official_domain=None
         )
@@ -300,58 +587,96 @@ def run_one_pager_pipeline(
 
         for field, field_data in verified_results.items():
 
-            accepted = field_data.get("results", [])
-            rejected = field_data.get("rejected_results", [])
+            accepted = field_data.get(
+                "results",
+                []
+            )
+
+            rejected = field_data.get(
+                "rejected_results",
+                []
+            )
 
             total_verified += len(accepted)
             total_rejected += len(rejected)
 
             print(f"\nField: {field}")
-            print("Verified:", len(accepted))
-            print("Rejected:", len(rejected))
 
-        print("\nTotal verified:", total_verified)
+            print(
+                "Verified results:",
+                len(accepted)
+            )
+
+            print(
+                "Rejected results:",
+                len(rejected)
+            )
+
+            for result in accepted:
+
+                print(
+                    "[VERIFIED]",
+                    result.get("title", ""),
+                    result.get("url", "")
+                )
+
+            for result in rejected:
+
+                print(
+                    "[REJECTED]",
+                    result.get("title", ""),
+                    result.get("url", "")
+                )
+
+        print("\nIdentity verification summary")
+        print("Total verified:", total_verified)
         print("Total rejected:", total_rejected)
 
     else:
 
-        print("\nNo missing fields. Skipping DDGS search.")
+        print("\nNo missing fields. Skipping web search.")
 
-        verified_results = {}
+        progress.progress(40)
 
     # --------------------------------------------------------
-    # STEP 5: CRAWL VERIFIED WEBPAGES
+    # STEP 6: CRAWL4AI
     # --------------------------------------------------------
 
     status.update(
-        label="Step 5/12: Crawling verified webpages...",
+        label="Step 6/10: Crawling verified webpages...",
         state="running"
     )
 
-    progress.progress(38)
+    progress.progress(50)
+
+    print("\nSTEP 6: CRAWL4AI")
 
     if verified_results:
+
+        # Pass the complete field-grouped search dictionary.
+        # The crawler collects unique verified URLs.
 
         crawled_pages = crawl_search_results(
             verified_results
         )
 
-    else:
-
-        crawled_pages = []
-
-    print("\nTotal crawled pages:", len(crawled_pages))
+    print(
+        "Total crawled pages:",
+        len(crawled_pages)
+    )
 
     # --------------------------------------------------------
-    # STEP 6: TEXT CHUNKING
+    # STEP 7: TEXT CHUNKING
     # --------------------------------------------------------
 
     status.update(
-        label="Step 6/12: Splitting webpage content...",
+        label="Step 7/10: Splitting webpage content into chunks...",
         state="running"
     )
 
-    progress.progress(48)
+    progress.progress(59)
+
+    print("\nSTEP 7: TEXT CHUNKING")
 
     if crawled_pages:
 
@@ -359,22 +684,23 @@ def run_one_pager_pipeline(
             crawled_pages
         )
 
-    else:
-
-        chunks = []
-
-    print("\nTotal text chunks:", len(chunks))
+    print(
+        "Total text chunks:",
+        len(chunks)
+    )
 
     # --------------------------------------------------------
-    # STEP 7: RELEVANCE FILTERING
+    # STEP 8: RELEVANCE FILTERING
     # --------------------------------------------------------
 
     status.update(
-        label="Step 7/12: Filtering relevant evidence...",
+        label="Step 8/10: Filtering relevant evidence...",
         state="running"
     )
 
-    progress.progress(58)
+    progress.progress(68)
+
+    print("\nSTEP 8: RELEVANCE FILTERING")
 
     if chunks:
 
@@ -385,27 +711,57 @@ def run_one_pager_pipeline(
             minimum_score=1
         )
 
-    else:
+    total_relevant_chunks = 0
 
-        filtered_results = {}
+    for field, result in filtered_results.items():
 
-    total_relevant = sum(
-        result.get("chunks_found", 0)
-        for result in filtered_results.values()
+        count = result.get(
+            "chunks_found",
+            0
+        )
+
+        total_relevant_chunks += count
+
+        print(f"\nField: {field}")
+        print("Relevant chunks:", count)
+
+        for evidence in result.get("evidence", []):
+
+            print(
+                "Score:",
+                evidence.get("relevance_score")
+            )
+
+            print(
+                "Source:",
+                evidence.get("url")
+            )
+
+            print(
+                "Preview:",
+                evidence.get("text", "")[:200].replace(
+                    "\n",
+                    " "
+                )
+            )
+
+    print(
+        "\nTotal relevant chunks:",
+        total_relevant_chunks
     )
 
-    print("\nTotal relevant chunks:", total_relevant)
-
     # --------------------------------------------------------
-    # STEP 8: WEB EXTRACTION
+    # STEP 9: WEB EXTRACTION
     # --------------------------------------------------------
 
     status.update(
-        label="Step 8/12: Extracting information from web evidence...",
+        label="Step 9/10: Extracting information from web evidence...",
         state="running"
     )
 
-    progress.progress(68)
+    progress.progress(77)
+
+    print("\nSTEP 9: WEB EXTRACTION")
 
     if filtered_results:
 
@@ -413,32 +769,33 @@ def run_one_pager_pipeline(
             filtered_results
         )
 
-    else:
-
-        web_results = {}
-
     # --------------------------------------------------------
-    # STEP 9: MERGE RESULTS
+    # STEP 10: MERGE RESULTS
     # --------------------------------------------------------
 
     status.update(
-        label="Step 9/12: Combining extraction results...",
+        label="Step 10/10: Merging and preparing final information...",
         state="running"
     )
 
-    progress.progress(77)
+    progress.progress(85)
+
+    print("\nSTEP 10: MERGING RESULTS")
 
     final_json, provenance = merge_extractions(
         questionnaire_data=questionnaire_data,
         web_results=web_results
     )
 
-    final_json = get_plain_dict(final_json)
+    final_json = get_plain_dict(
+        final_json
+    )
+
+    # Keep the names entered by the user authoritative.
 
     final_json.setdefault("company", {})
     final_json.setdefault("product", {})
 
-    # User-entered names always take priority.
     final_json["company"]["company_name"] = (
         company_name.strip()
     )
@@ -447,18 +804,18 @@ def run_one_pager_pipeline(
         product_name.strip()
     )
 
-    # --------------------------------------------------------
-    # STEP 10: SAVE JSON AND PROVENANCE
-    # --------------------------------------------------------
+    print("\nFINAL ONE-PAGER JSON")
 
-    status.update(
-        label="Step 10/12: Saving extracted information...",
-        state="running"
+    print(
+        json.dumps(
+            final_json,
+            indent=4,
+            ensure_ascii=False,
+            default=str
+        )
     )
 
-    progress.progress(83)
-
-    save_final_json(final_json)
+    # Save provenance.
 
     save_json(
         provenance,
@@ -466,21 +823,25 @@ def run_one_pager_pipeline(
     )
 
     # --------------------------------------------------------
-    # STEP 11 AND 12: LOGO AND PPTX GENERATION
+    # GENERATE LOGOS, PPTX AND PDF
     # --------------------------------------------------------
 
     status.update(
-        label="Step 11/12: Extracting logos...",
+        label="Generating logos, PowerPoint and PDF preview...",
         state="running"
     )
 
     progress.progress(90)
 
-    regenerate_output(
-        final_json,
-        progress,
-        status,
-        initial=True
+    generated_files = generate_output_files(
+        final_json
+    )
+
+    progress.progress(100)
+
+    status.update(
+        label="One-Pager generated successfully!",
+        state="complete"
     )
 
     return {
@@ -489,317 +850,145 @@ def run_one_pager_pipeline(
         "questionnaire_evidence": questionnaire_evidence,
         "verification": verification,
         "missing_info": missing_info,
-        "search_results": verified_results,
+        "search_results": search_results,
+        "verified_results": verified_results,
         "crawled_pages": crawled_pages,
         "chunks": chunks,
         "filtered_results": filtered_results,
-        "web_results": web_results
+        "web_results": web_results,
+        "pptx_path": generated_files["pptx"],
+        "pdf_path": generated_files["pdf"]
     }
 
 
 # ============================================================
-# 7. LOGO EXTRACTION AND PPTX REGENERATION
+# 10. EDITOR HELPER FUNCTIONS
 # ============================================================
 
-def regenerate_output(
-    final_data,
-    progress=None,
-    status=None,
-    initial=False
-):
+def value_to_editor_text(value):
     """
-    Use ONLY the current final JSON for logo extraction.
-
-    refresh=True forces the extractor to bypass its download
-    cache and try fetching the current entries again.
+    Convert existing JSON values into editable text.
     """
 
-    print("\n" + "=" * 65)
-    print("FINAL DATA: LOGO EXTRACTION")
-    print("=" * 65)
+    if value is None:
+        return ""
 
-    # Save the exact current answers before extracting logos.
-    save_final_json(final_data)
+    if isinstance(value, (dict, list)):
 
-    # Remove the previous PPTX to prevent stale downloads.
-    clear_previous_output()
-
-    log_buffer = io.StringIO()
-    terminal = Tee(
-        __import__("sys").stdout,
-        log_buffer
-    )
-
-    with redirect_stdout(terminal):
-
-        logo_extractor.run_batch(
-            schema_path=PPTX_INPUT_JSON,
-            out_path=LOGO_OUTPUT_JSON,
-            logo_dir=LOGO_DIR,
-            domains_file=BASE_DIR / "company_domains.json",
-            max_per_row=4,
-            refresh=True
+        return json.dumps(
+            value,
+            ensure_ascii=False,
+            indent=2
         )
 
-    if status is not None:
-
-        status.update(
-            label="Step 12/12: Generating editable PowerPoint...",
-            state="running"
-        )
-
-    if progress is not None:
-        progress.progress(96)
-
-    print("\nGenerating PowerPoint from final edited data...")
-
-    # Existing generator reads its configured JSON and logo folders.
-    generate_presentation()
-
-    if not PPTX_OUTPUT_FILE.exists():
-
-        raise FileNotFoundError(
-            "PPTX generation completed, but the expected file "
-            f"was not found: {PPTX_OUTPUT_FILE}"
-        )
-
-    if PPTX_OUTPUT_FILE.stat().st_size == 0:
-
-        raise ValueError(
-            "The generated PowerPoint file is empty."
-        )
-
-    if progress is not None:
-        progress.progress(100)
-
-    if status is not None:
-
-        status.update(
-            label="One-Pager generated successfully!",
-            state="complete"
-        )
-
-    return log_buffer.getvalue()
+    return str(value)
 
 
-# ============================================================
-# 8. EDITABLE FIELD INTERFACE
-# ============================================================
-
-def edit_section(section_name, section_data, section_key):
+def parse_editor_value(edited_text, original_value):
     """
-    Display every field and its answer as an editable input.
-
-    List fields can be edited one entry per line.
+    Convert edited text back into the original data type.
     """
 
-    if not isinstance(section_data, dict):
-        return section_data
+    if not edited_text.strip():
 
-    edited_data = {}
+        return None
 
-    st.subheader(section_name)
+    if isinstance(original_value, list):
 
-    for field_name, original_value in section_data.items():
+        try:
+            parsed = json.loads(edited_text)
 
-        field_label = field_name.replace(
-            "_", " "
-        ).title()
+            if isinstance(parsed, list):
+                return parsed
 
-        widget_key = f"{section_key}_{field_name}"
+        except json.JSONDecodeError:
+            pass
 
-        # ----------------------------------------------------
-        # LIST FIELDS
-        # ----------------------------------------------------
-
-        if isinstance(original_value, list):
-
-            display_value = "\n".join(
-                str(item) for item in original_value
-            )
-
-            edited_value = st.text_area(
-                field_label,
-                value=display_value,
-                key=widget_key,
-                help="Enter one item per line. Remove a line to remove an item."
-            )
-
-            edited_data[field_name] = [
-                line.strip()
-                for line in edited_value.splitlines()
-                if line.strip()
-            ]
-
-        # ----------------------------------------------------
-        # DICTIONARY FIELDS
-        # ----------------------------------------------------
-
-        elif isinstance(original_value, dict):
-
-            display_value = json.dumps(
-                original_value,
-                indent=2,
-                ensure_ascii=False
-            )
-
-            edited_value = st.text_area(
-                field_label,
-                value=display_value,
-                key=widget_key
-            )
-
-            try:
-                edited_data[field_name] = json.loads(
-                    edited_value
-                )
-
-            except json.JSONDecodeError:
-
-                st.warning(
-                    f"{field_label}: Please enter valid JSON."
-                )
-
-                edited_data[field_name] = original_value
-
-        # ----------------------------------------------------
-        # NORMAL TEXT FIELDS
-        # ----------------------------------------------------
-
-        else:
-
-            display_value = (
-                ""
-                if original_value is None
-                else str(original_value)
-            )
-
-            edited_value = st.text_area(
-                field_label,
-                value=display_value,
-                key=widget_key,
-                height=90
-            )
-
-            edited_data[field_name] = (
-                edited_value.strip()
-                if edited_value.strip()
-                else None
-            )
-
-    return edited_data
-
-
-def get_edited_final_data(original_data):
-    """Create a new copy containing the user's edited answers."""
-
-    edited_data = deepcopy(original_data)
-
-    st.header("Review and Edit Extracted Information")
-
-    st.info(
-        "Edit any answer below. For customers, GTM partners and "
-        "competitors, enter one organisation per line. "
-        "Removing an entry also removes it from the next generated PPTX."
-    )
-
-    company_data = edited_data.get("company", {})
-    product_data = edited_data.get("product", {})
-
-    company_data = edit_section(
-        "Company Information",
-        company_data,
-        "company"
-    )
-
-    product_data = edit_section(
-        "Product Information",
-        product_data,
-        "product"
-    )
-
-    edited_data["company"] = company_data
-    edited_data["product"] = product_data
-
-    return edited_data
-
-
-# ============================================================
-# 9. POWERPOINT PREVIEW
-# ============================================================
-
-def convert_pptx_to_pdf(pptx_path):
-    """
-    Convert the generated PowerPoint to PDF using LibreOffice.
-
-    Requires LibreOffice to be installed and soffice available
-    in the system PATH.
-    """
-
-    pptx_path = Path(pptx_path)
-
-    with tempfile.TemporaryDirectory() as temp_dir:
-
-        temp_path = Path(temp_dir)
-
-        command = [
-            "soffice",
-            "--headless",
-            "--convert-to",
-            "pdf",
-            "--outdir",
-            str(temp_path),
-            str(pptx_path)
+        return [
+            item.strip()
+            for item in edited_text.splitlines()
+            if item.strip()
         ]
 
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            timeout=120
-        )
+    if isinstance(original_value, dict):
 
-        pdf_path = temp_path / (
-            pptx_path.stem + ".pdf"
-        )
+        parsed = json.loads(edited_text)
 
-        if result.returncode != 0 or not pdf_path.exists():
+        if not isinstance(parsed, dict):
 
-            raise RuntimeError(
-                "PowerPoint preview conversion failed.\n"
-                + result.stderr
-                + "\n"
-                + result.stdout
+            raise ValueError(
+                "This field must contain a JSON object."
             )
 
-        return pdf_path.read_bytes()
+        return parsed
+
+    if isinstance(original_value, bool):
+
+        return edited_text.strip().lower() in (
+            "true",
+            "yes",
+            "1"
+        )
+
+    if isinstance(original_value, int):
+
+        try:
+            return int(edited_text)
+        except ValueError:
+            return edited_text
+
+    if isinstance(original_value, float):
+
+        try:
+            return float(edited_text)
+        except ValueError:
+            return edited_text
+
+    return edited_text.strip()
 
 
-def display_pdf_preview(pdf_bytes):
-    """Embed the actual converted PowerPoint as a PDF preview."""
-
-    encoded_pdf = base64.b64encode(
-        pdf_bytes
-    ).decode("utf-8")
-
-    pdf_html = f"""
-        <iframe
-            src="data:application/pdf;base64,{encoded_pdf}"
-            width="100%"
-            height="750"
-            style="border: none;">
-        </iframe>
+def update_final_data(original_data, edited_values):
+    """
+    Apply user edits to company and product JSON sections.
     """
 
-    st.components.v1.html(
-        pdf_html,
-        height=770,
-        scrolling=True
+    updated_data = copy.deepcopy(
+        original_data
     )
+
+    for section in ("company", "product"):
+
+        original_section = original_data.get(
+            section,
+            {}
+        )
+
+        updated_data.setdefault(
+            section,
+            {}
+        )
+
+        for field, original_value in original_section.items():
+
+            key = f"edit_{section}_{field}"
+
+            if key not in edited_values:
+                continue
+
+            updated_value = parse_editor_value(
+                edited_values[key],
+                original_value
+            )
+
+            updated_data[section][field] = (
+                updated_value
+            )
+
+    return updated_data
 
 
 # ============================================================
-# 10. FRONTEND - USER INPUT
+# 11. STREAMLIT FRONTEND
 # ============================================================
 
 st.title("Company One-Pager Generator")
@@ -811,26 +1000,42 @@ st.write(
 
 st.divider()
 
+
+# ============================================================
+# INPUT SECTION
+# ============================================================
+
 st.subheader("Company and Product Information")
 
 company_name = st.text_input(
     "Company Name",
-    placeholder="Enter company name"
+    placeholder="Enter company name",
+    key="input_company_name"
 )
 
 product_name = st.text_input(
     "Product Name",
-    placeholder="Enter product name"
+    placeholder="Enter product name",
+    key="input_product_name"
 )
 
 uploaded_file = st.file_uploader(
     "Upload Questionnaire",
-    type=["pdf", "docx", "doc", "pptx", "txt"]
+    type=[
+        "pdf",
+        "docx",
+        "doc",
+        "pptx",
+        "txt"
+    ],
+    help="Upload the company or product questionnaire."
 )
+
+st.divider()
 
 
 # ============================================================
-# 11. INITIAL GENERATION BUTTON
+# GENERATE BUTTON
 # ============================================================
 
 if st.button(
@@ -845,12 +1050,14 @@ if st.button(
         uploaded_file
     ):
 
-        # Reset previous generation state.
+        st.session_state.generated_pptx = None
+        st.session_state.generated_pdf = None
         st.session_state.final_data = None
         st.session_state.provenance = None
-        st.session_state.generated_pptx = None
-        st.session_state.generation_logs = ""
-        st.session_state.stage = "input"
+        st.session_state.show_editor = False
+
+        st.session_state.company_name = company_name.strip()
+        st.session_state.product_name = product_name.strip()
 
         progress = st.progress(0)
 
@@ -869,194 +1076,243 @@ if st.button(
                     status=status
                 )
 
-                st.session_state.final_data = (
-                    result["final_json"]
-                )
+            st.session_state.generated_pptx = str(
+                result["pptx_path"]
+            )
 
-                st.session_state.provenance = (
-                    result["provenance"]
-                )
+            st.session_state.generated_pdf = str(
+                result["pdf_path"]
+            )
 
-                st.session_state.generated_pptx = str(
-                    PPTX_OUTPUT_FILE
-                )
+            st.session_state.final_data = (
+                result["final_json"]
+            )
 
-                st.session_state.stage = "review"
-
-                st.session_state.generation_logs = (
-                    "Initial generation completed."
-                )
+            st.session_state.provenance = (
+                result["provenance"]
+            )
 
             st.success(
-                "Initial One-Pager generated successfully!"
+                "Your Company One-Pager has been generated!"
             )
 
         except Exception as error:
 
-            st.error("One-Pager generation failed.")
+            st.error(
+                "One-Pager generation failed."
+            )
+
             st.exception(error)
 
 
 # ============================================================
-# 12. FRONTEND - REVIEW AND EDIT
+# 12. GENERATED ONE-PAGER PREVIEW
 # ============================================================
 
 if st.session_state.final_data is not None:
 
     st.divider()
 
-    edited_final_data = get_edited_final_data(
-        st.session_state.final_data
-    )
+    st.subheader("Generated One-Pager Preview")
 
-    # --------------------------------------------------------
-    # REGENERATE BUTTON
-    # --------------------------------------------------------
+    pdf_path = st.session_state.generated_pdf
 
-    st.divider()
+    if pdf_path and Path(pdf_path).exists():
 
-    st.subheader("Regenerate One-Pager")
-
-    if st.button(
-        "Save Changes and Regenerate PPTX",
-        type="primary",
-        use_container_width=True
-    ):
-
-        progress = st.progress(0)
-
-        try:
-
-            with st.status(
-                "Applying your edits...",
-                expanded=True
-            ) as status:
-
-                # User-edited values become the new source of truth.
-                st.session_state.final_data = deepcopy(
-                    edited_final_data
-                )
-
-                # Save final data before logo extraction.
-                save_final_json(
-                    st.session_state.final_data
-                )
-
-                # Refresh logos and regenerate PPTX.
-                logs = regenerate_output(
-                    final_data=st.session_state.final_data,
-                    progress=progress,
-                    status=status
-                )
-
-                st.session_state.generation_logs = logs
-
-                st.session_state.generated_pptx = str(
-                    PPTX_OUTPUT_FILE
-                )
-
-                st.session_state.preview_version += 1
-
-            st.success(
-                "Updated One-Pager generated successfully!"
-            )
-
-        except Exception as error:
-
-            st.error("Regeneration failed.")
-            st.exception(error)
-
-    # --------------------------------------------------------
-    # DISPLAY LOGO EXTRACTION LOGS
-    # --------------------------------------------------------
-
-    if st.session_state.generation_logs:
-
-        with st.expander(
-            "View Logo Extraction Logs",
-            expanded=False
-        ):
-
-            st.text(
-                st.session_state.generation_logs
-            )
-
-    # --------------------------------------------------------
-    # FINAL JSON PREVIEW
-    # --------------------------------------------------------
-
-    with st.expander(
-        "View Final JSON",
-        expanded=False
-    ):
-
-        st.json(
-            edited_final_data
-        )
-
-    # --------------------------------------------------------
-    # POWERPOINT PREVIEW
-    # --------------------------------------------------------
-
-    st.divider()
-
-    st.header("PowerPoint Preview")
-
-    pptx_path = st.session_state.generated_pptx
-
-    if (
-        pptx_path
-        and Path(pptx_path).exists()
-        and Path(pptx_path).stat().st_size > 0
-    ):
-
-        try:
-
-            pdf_bytes = convert_pptx_to_pdf(
-                pptx_path
-            )
-
-            display_pdf_preview(pdf_bytes)
-
-        except Exception as error:
-
-            st.warning(
-                "The PowerPoint was generated, but the "
-                "in-app preview could not be displayed."
-            )
-
-            st.code(str(error))
-
-            st.info(
-                "Install LibreOffice and ensure 'soffice' "
-                "is available in your system PATH."
-            )
+        display_pdf_preview(pdf_path)
 
     else:
 
-        st.info(
-            "Generate the PowerPoint to see its preview here."
+        st.warning(
+            "The PDF preview could not be found."
         )
 
     # --------------------------------------------------------
-    # DOWNLOAD FINAL POWERPOINT
+    # EDIT BUTTON
     # --------------------------------------------------------
 
     st.divider()
 
-    st.header("Download Your One-Pager")
-
-    if (
-        pptx_path
-        and Path(pptx_path).exists()
+    if st.button(
+        "✏️ Edit One-Pager",
+        type="secondary",
+        use_container_width=True
     ):
 
-        with open(pptx_path, "rb") as file:
+        st.session_state.show_editor = (
+            not st.session_state.show_editor
+        )
+
+
+# ============================================================
+# 13. EDIT FIELDS
+# ============================================================
+
+if (
+    st.session_state.final_data is not None
+    and st.session_state.show_editor
+):
+
+    st.divider()
+
+    st.subheader("Edit One-Pager Information")
+
+    st.info(
+        "Modify the answers below. "
+        "The generated PowerPoint will be updated "
+        "when you save your changes."
+    )
+
+    edited_values = {}
+
+    with st.form("one_pager_edit_form"):
+
+        for section in ("company", "product"):
+
+            section_data = st.session_state.final_data.get(
+                section,
+                {}
+            )
+
+            if not section_data:
+                continue
+
+            st.markdown(
+                f"### {section.replace('_', ' ').title()} Information"
+            )
+
+            for field, original_value in section_data.items():
+
+                field_label = field.replace(
+                    "_",
+                    " "
+                ).title()
+
+                editor_key = f"edit_{section}_{field}"
+
+                editor_text = value_to_editor_text(
+                    original_value
+                )
+
+                edited_values[editor_key] = st.text_area(
+                    field_label,
+                    value=editor_text,
+                    key=editor_key,
+                    height=100 if isinstance(
+                        original_value,
+                        (list, dict)
+                    ) else 75
+                )
+
+        st.divider()
+
+        save_changes = st.form_submit_button(
+            "💾 Save Changes & Regenerate",
+            type="primary",
+            use_container_width=True
+        )
+
+    if save_changes:
+
+        try:
+
+            # Apply the edited values to a copy of the JSON.
+
+            updated_final_data = update_final_data(
+                st.session_state.final_data,
+                edited_values
+            )
+
+            st.info(
+                "Saving changes and regenerating the One-Pager..."
+            )
+
+            progress = st.progress(0)
+
+            with st.status(
+                "Regenerating your One-Pager...",
+                expanded=True
+            ) as status:
+
+                status.update(
+                    label="Saving edited information...",
+                    state="running"
+                )
+
+                progress.progress(15)
+
+                # Update the JSON and regenerate the outputs.
+
+                generated_files = generate_output_files(
+                    updated_final_data
+                )
+
+                progress.progress(100)
+
+                status.update(
+                    label="Updated One-Pager generated successfully!",
+                    state="complete"
+                )
+
+            # Update Streamlit session state.
+
+            st.session_state.final_data = (
+                updated_final_data
+            )
+
+            st.session_state.generated_pptx = str(
+                generated_files["pptx"]
+            )
+
+            st.session_state.generated_pdf = str(
+                generated_files["pdf"]
+            )
+
+            st.session_state.show_editor = False
+
+            st.success(
+                "Your edited One-Pager has been regenerated successfully!"
+            )
+
+            st.rerun()
+
+        except Exception as error:
+
+            st.error(
+                "Unable to save and regenerate the One-Pager."
+            )
+
+            st.exception(error)
+
+
+# ============================================================
+# 14. DOWNLOAD POWERPOINT
+# ============================================================
+
+if (
+    st.session_state.final_data is not None
+    and st.session_state.generated_pptx
+):
+
+    st.divider()
+
+    st.subheader("Download Your One-Pager")
+
+    pptx_path = Path(
+        st.session_state.generated_pptx
+    )
+
+    if pptx_path.exists():
+
+        with open(
+            pptx_path,
+            "rb"
+        ) as file:
 
             pptx_bytes = file.read()
 
         st.download_button(
-            label="Download Editable PowerPoint",
+            label="⬇️ Download Editable PowerPoint",
             data=pptx_bytes,
             file_name="company_one_pager.pptx",
             mime=(
@@ -1069,6 +1325,22 @@ if st.session_state.final_data is not None:
 
     else:
 
-        st.info(
-            "The PowerPoint file is not available yet."
+        st.error(
+            "The generated PowerPoint file could not be found."
+        )
+
+
+# ============================================================
+# 15. FINAL JSON VIEW
+# ============================================================
+
+if st.session_state.final_data is not None:
+
+    with st.expander(
+        "View Final Extracted JSON",
+        expanded=False
+    ):
+
+        st.json(
+            st.session_state.final_data
         )
