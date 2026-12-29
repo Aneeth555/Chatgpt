@@ -45,7 +45,7 @@ try:
 except ImportError:  # pragma: no cover
     BeautifulSoup = None
 
-LOGO_ALGO = "v7-linkedin-only"   # bump to ignore logos cached by an older version of this script
+LOGO_ALGO = "v8-linkedin-identity-fix"   # bump to ignore logos cached by an older version of this script
 BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,image/avif,image/webp,image/svg+xml,image/*,*/*;q=0.8",
@@ -472,11 +472,12 @@ def wikidata_logo_bytes(name: str, fetch: Fetcher) -> Optional[bytes]:
 def linkedin_logo_bytes(name: str, fetch: Fetcher = http_get,
                         cache_dir: str | Path = ".logo_cache",
                         log: Callable[[str], None] = lambda m: None) -> Optional[bytes]:
-    """Find a public LinkedIn COMPANY page and fetch its company-logo image.
+    """Find a matching public LinkedIn COMPANY page and fetch its company logo.
 
-    This deliberately does not log in, bypass restrictions, or use personal
-    profile photos. LinkedIn may block automated access; in that case the
-    normal official-website/Wikimedia fallbacks continue to run.
+    Identity is checked using multiple public signals: search-result title,
+    LinkedIn company URL slug, and page metadata/text. This is useful because
+    LinkedIn often serves incomplete metadata to unauthenticated requests.
+    It never uses personal profile photos or bypasses login restrictions.
     """
     if not name or BeautifulSoup is None:
         return None
@@ -490,10 +491,27 @@ def linkedin_logo_bytes(name: str, fetch: Fetcher = http_get,
         page_cache = {}
 
     cache_key = norm(name)
-    page_url = page_cache.get(cache_key)
+    cached = page_cache.get(cache_key)
+    page_url = cached.get("url") if isinstance(cached, dict) else cached
+    search_title = cached.get("title", "") if isinstance(cached, dict) else ""
+
+    def slug_match(url: str) -> float:
+        path_parts = [x for x in urlparse(url).path.split("/") if x]
+        company_slug = path_parts[1] if len(path_parts) > 1 and path_parts[0].lower() == "company" else ""
+        target, candidate = norm(name), norm(company_slug)
+        if not target or not candidate:
+            return 0.0
+        if target == candidate or target in candidate or candidate in target:
+            return 1.0
+        return difflib.SequenceMatcher(None, target, candidate).ratio()
+
+    # Re-check stale or obviously unrelated cached slugs.
+    if page_url and slug_match(page_url) < 0.45:
+        page_url, search_title = None, ""
+
     if not page_url:
         try:
-            results = _web_search(f'"{name}" site:linkedin.com/company', max_results=8)
+            results = _web_search(f'"{name}" LinkedIn company page site:linkedin.com/company', max_results=12)
         except Exception as exc:
             log(f"  LinkedIn company-page search failed: {exc}")
             results = []
@@ -506,26 +524,27 @@ def linkedin_logo_bytes(name: str, fetch: Fetcher = http_get,
             path = parsed.path.lower().strip("/")
             if host not in ("linkedin.com", "uk.linkedin.com", "in.linkedin.com"):
                 continue
-            if not (path == "company" or path.startswith("company/")):
+            if not path.startswith("company/"):
                 continue
             title = result.get("title", "") or ""
-            similarity = difflib.SequenceMatcher(None, norm(name), norm(title)).ratio()
-            # Search result must identify the requested organisation, not merely
-            # be any LinkedIn company page returned for a broad query.
-            if similarity >= 0.45 or norm(name) in norm(title):
+            title_score = difflib.SequenceMatcher(None, norm(name), norm(title)).ratio()
+            slug_score = slug_match(url)
+            # Accept only candidates with a meaningful name match in title or URL slug.
+            if title_score >= 0.42 or slug_score >= 0.55 or norm(name) in norm(title):
                 clean_url = f"https://www.linkedin.com/{path}/"
-                candidates.append((similarity, clean_url))
+                candidates.append((max(title_score, slug_score), clean_url, title))
         if candidates:
-            candidates.sort(reverse=True)
-            page_url = candidates[0][1]
-            page_cache[cache_key] = page_url
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            score, page_url, search_title = candidates[0]
+            page_cache[cache_key] = {"url": page_url, "title": search_title}
             try:
                 page_cache_file.write_text(json.dumps(page_cache, indent=2), encoding="utf-8")
             except Exception:
                 pass
+            log(f"  selected LinkedIn page (match score {score:.2f}): {page_url}")
 
     if not page_url:
-        log("  no public LinkedIn company page found")
+        log("  no matching public LinkedIn company page found")
         return None
 
     log(f"  checking public LinkedIn company page: {page_url}")
@@ -536,22 +555,32 @@ def linkedin_logo_bytes(name: str, fetch: Fetcher = http_get,
         return None
 
     soup = BeautifulSoup(html, "html.parser")
-    page_text = " ".join([
+    page_bits = [
         soup.title.get_text(" ", strip=True) if soup.title else "",
         (soup.find("meta", property="og:title") or {}).get("content", ""),
         (soup.find("meta", attrs={"name": "description"}) or {}).get("content", ""),
-    ])
-    if norm(name) not in norm(page_text) and difflib.SequenceMatcher(None, norm(name), norm(page_text)).ratio() < 0.35:
-        log("  LinkedIn page identity could not be confirmed; skipping its image")
+        (soup.find("meta", property="og:description") or {}).get("content", ""),
+        search_title,
+    ]
+    page_text = " ".join(page_bits)
+    text_match = norm(name) in norm(page_text) or difflib.SequenceMatcher(None, norm(name), norm(page_text)).ratio() >= 0.30
+    url_match = slug_match(page_url) >= 0.55
+    title_match = bool(search_title) and (
+        norm(name) in norm(search_title) or
+        difflib.SequenceMatcher(None, norm(name), norm(search_title)).ratio() >= 0.42
+    )
+    if not (text_match or url_match or title_match):
+        log("  LinkedIn page identity could not be confirmed from title, URL slug, or metadata; skipping image")
         return None
+    log(f"  LinkedIn page identity accepted (URL match={url_match}, title match={title_match}, metadata match={text_match})")
 
-    image_candidates = []
-    # LinkedIn's company-page logo normally uses a media.licdn.com URL containing
-    # 'company-logo'. Only those are treated as high-confidence logo candidates.
+    image_candidates: list[tuple[int, str]] = []
+    # Company logos are commonly served from media.licdn.com. Prefer explicit
+    # company-logo resources and image elements whose alt/class identify a logo.
     for img in soup.find_all("img"):
         attrs = " ".join(str(img.get(k, "")) for k in
                           ("alt", "title", "class", "id", "data-delayed-url", "src", "data-src"))
-        urls = [img.get("data-delayed-url"), img.get("data-src"), img.get("src")]
+        urls = [img.get("data-delayed-url"), img.get("data-src"), img.get("src"), img.get("data-licdn-src")]
         for url in urls:
             if not url or url.startswith("data:"):
                 continue
@@ -561,35 +590,35 @@ def linkedin_logo_bytes(name: str, fetch: Fetcher = http_get,
                 continue
             score = 100 if "company-logo" in low else 0
             if "logo" in attrs.lower():
-                score += 30
-            if norm(name) and norm(name) in norm(attrs):
-                score += 25
-            if score >= 100:
+                score += 35
+            if norm(name) in norm(attrs):
+                score += 20
+            # Don't accept generic profile/avatar images without company-logo evidence.
+            if score >= 35:
                 image_candidates.append((score, full_url))
 
-    # Public LinkedIn pages sometimes expose the company logo in Open Graph
-    # metadata. Accept it only when it is clearly a LinkedIn-hosted image and
-    # appears square after decoding; this prevents using wide cover photos.
-    for prop in ("og:image", "twitter:image"):
-        meta = soup.find("meta", property=prop) or soup.find("meta", attrs={"name": prop})
+    # Some public page variants expose the logo only through Open Graph metadata.
+    for key in ("og:image", "twitter:image"):
+        meta = soup.find("meta", property=key) or soup.find("meta", attrs={"name": key})
         url = meta.get("content") if meta else None
         if url and "media.licdn.com" in url.lower():
-            image_candidates.append((20, urljoin(page_url, url)))
+            score = 45 if "company-logo" in url.lower() else 10
+            image_candidates.append((score, urljoin(page_url, url)))
 
-    seen = set()
-    for _, image_url in sorted(image_candidates, reverse=True):
-        if image_url in seen:
-            continue
-        seen.add(image_url)
+    # De-duplicate while preserving the highest-scored candidate first.
+    ranked: dict[str, int] = {}
+    for score, url in image_candidates:
+        ranked[url] = max(score, ranked.get(url, -1))
+    for image_url, score in sorted(ranked.items(), key=lambda item: item[1], reverse=True):
         try:
             raw = fetch(image_url)
             image = normalise(raw)
             w, h = image.size
-            if not (0.70 <= w / h <= 1.40):
+            if not (0.65 <= w / h <= 1.50):
                 raise ValueError(f"not square enough for a company logo ({w}x{h})")
-            if max(w, h) < GOOD_SIDE:
-                raise ValueError(f"LinkedIn logo is too small ({w}x{h})")
-            log(f"  LinkedIn company logo image found: {image_url}")
+            if max(w, h) < MIN_SIDE:
+                raise ValueError(f"LinkedIn image is too small ({w}x{h})")
+            log(f"  LinkedIn image candidate accepted (score {score}): {image_url}")
             return raw
         except Exception as exc:
             log(f"  LinkedIn image candidate rejected: {exc}")
